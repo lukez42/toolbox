@@ -166,15 +166,16 @@ networksetup -setwebproxystate Wi-Fi off
 networksetup -setsecurewebproxystate Wi-Fi off
 ```
 
-### WeChat Channels video doesn't show the Download button
-1. Confirm **WeChat Capture** is toggled **ON** in Siphon.
-2. Verify `LocalWeChatProxyCA` is trusted in **Keychain Access → System** (or re-trust via CLI):
+### WeChat Channels video doesn't show the Download button (or Feed stays empty)
+1. Confirm **Capture** is toggled **ON** in Siphon.
+2. **WeChat 4.2.x (`engineConfig.json`)**: If WeChat 4.2+ uses its built-in LiteApp engine for Channels, quit WeChat completely (`⌘Q`), back up `engineConfig.json` inside `~/Library/Containers/com.tencent.xinWeChat/Data/Documents/app_data/radium/`, and set `"handleFinder": false` inside `featureSwitch`.
+3. **Clear LiteApp cache**: Quit WeChat completely (`⌘Q`) while Siphon Capture is **ON** (or turn Capture ON while WeChat is closed), wait 2 seconds so `wx_channels_download` clears the LiteApp SDK cache, then reopen WeChat and enter Channels fresh.
+4. Verify `LocalWeChatProxyCA` is trusted in **Keychain Access → System** (or re-trust via CLI):
    ```bash
    sudo security add-trusted-cert -d -r trustRoot \
      -k /Library/Keychains/System.keychain \
      ~/Siphon/tools/wx_channels_download/certs/local_ca.pem
    ```
-3. Fully quit and reopen WeChat Desktop after trusting the certificate.
 
 ### Remove the Private Root CA Completely
 ```bash

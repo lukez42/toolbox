@@ -1353,6 +1353,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let wxDirURL = URL(fileURLWithPath: WX_DIR)
         guard fm.fileExists(atPath: wxDirURL.path) else { return }
 
+        // 0. Auto-heal stale root-owned WeChat LiteApp version lockfile if unreadable
+        let liteAppMarker = fm.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Containers/com.tencent.xinWeChat/Data/Documents/app_data/radium/web/profiles/.wxchannels-liteapp-sdk-version")
+            .path
+        if fm.fileExists(atPath: liteAppMarker) && !fm.isWritableFile(atPath: liteAppMarker) {
+            try? fm.removeItem(atPath: liteAppMarker)
+        }
+
         // 1. Install/update passive feed hook script (global.js)
         if let bundledHook = Bundle.main.url(forResource: "siphon_feed_hook", withExtension: "js"),
            let hookData = try? Data(contentsOf: bundledHook) {
@@ -2428,7 +2436,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         if ok {
             setStatus("Idle")
-            notify(title: "Siphon", subtitle: "Capture Active", body: "Download inside WeChat or from Siphon's Feed tab.")
+            let recentLog = (try? String(contentsOfFile: WX_LOG, encoding: .utf8)) ?? ""
+            if recentLog.suffix(600).contains("微信仍在运行") {
+                notify(
+                    title: "Siphon · Restart WeChat Once",
+                    subtitle: "Capture Active (LiteApp cache pending)",
+                    body: "Quit (⌘Q) and reopen WeChat so Channels loads with Siphon."
+                )
+            } else {
+                notify(title: "Siphon", subtitle: "Capture Active", body: "Download inside WeChat or from Siphon's Feed tab.")
+            }
             return
         }
 
