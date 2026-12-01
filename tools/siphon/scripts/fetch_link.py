@@ -373,7 +373,12 @@ def fetch_ytdlp(url: str, platform: str, out_dir: Path, mode: str) -> dict[str, 
     if mode == "audio":
         cmd += ["-f", "bestaudio[ext=m4a]/bestaudio/best", "-x", "--audio-format", "m4a"]
     else:
-        cmd += ["-f", "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/bv*[height<=1080]+ba/b", "--merge-output-format", "mp4"]
+        cmd += [
+            "-f",
+            "bv*[height<=1080][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/bv*[height<=1080]+ba/b",
+            "--merge-output-format",
+            "mp4",
+        ]
     cmd.append(url)
 
     pct_re = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
@@ -413,6 +418,12 @@ def fetch_ytdlp(url: str, platform: str, out_dir: Path, mode: str) -> dict[str, 
 
     rc = proc.wait()
     if rc != 0 or not final_path or not os.path.exists(final_path):
+        # Clean up any partial .part downloads left behind on failure
+        for part in out_dir.glob("*.part"):
+            try:
+                part.unlink()
+            except Exception:
+                pass
         msg = err_lines[-1] if err_lines else f"yt-dlp exited with code {rc}"
         raise RuntimeError(msg)
 
