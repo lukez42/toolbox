@@ -73,6 +73,10 @@ def sanitize_filename(name: str, fallback: str = "video") -> str:
 
 
 def find_bin(name: str) -> str:
+    # Prefer Siphon's own virtualenv bin first (ensures latest yt-dlp, not stale Homebrew copy)
+    venv_bin = os.path.join(os.path.dirname(sys.executable), name)
+    if os.path.isfile(venv_bin) and os.access(venv_bin, os.X_OK):
+        return venv_bin
     for d in ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"):
         p = os.path.join(d, name)
         if os.path.isfile(p) and os.access(p, os.X_OK):
@@ -356,6 +360,9 @@ def fetch_ytdlp(url: str, platform: str, out_dir: Path, mode: str) -> dict[str, 
         "--no-playlist",
         "--newline",
         "--windows-filenames",
+        "--retries", "3",
+        "--fragment-retries", "3",
+        "--extractor-retries", "3",
         "--ffmpeg-location", os.path.dirname(ffmpeg),
         "-o", out_tmpl,
         "--print", "after_move:FINAL_PATH:%(filepath)s",
@@ -366,7 +373,7 @@ def fetch_ytdlp(url: str, platform: str, out_dir: Path, mode: str) -> dict[str, 
     if mode == "audio":
         cmd += ["-f", "bestaudio[ext=m4a]/bestaudio/best", "-x", "--audio-format", "m4a"]
     else:
-        cmd += ["-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b", "--merge-output-format", "mp4"]
+        cmd += ["-f", "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/bv*[height<=1080]+ba/b", "--merge-output-format", "mp4"]
     cmd.append(url)
 
     pct_re = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")

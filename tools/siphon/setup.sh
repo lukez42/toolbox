@@ -18,24 +18,24 @@ echo "==> Unified output folder: $OUTPUT_DIR (Videos/ + Transcripts/)"
 mkdir -p "$SIPHON_HOME"/{inbox,logs} "$CERT_DIR" "$VIDEOS_DIR" "$TRANSCRIPTS_DIR"
 
 # 1. Check prerequisites
-for bin in ffmpeg ffprobe yt-dlp uv swiftc openssl curl; do
+for bin in ffmpeg ffprobe uv swiftc openssl curl; do
   if ! command -v "$bin" >/dev/null 2>&1; then
     echo "ERROR: Missing required dependency '$bin'." >&2
     echo "Install prerequisites on macOS with:" >&2
     echo "  xcode-select --install" >&2
-    echo "  brew install ffmpeg yt-dlp uv" >&2
+    echo "  brew install ffmpeg uv" >&2
     exit 1
   fi
 done
 
-# 2. Set up Python 3.12 virtualenv + mlx-qwen3-asr + playwright (for anonymous Douyin/XHS resolution)
+# 2. Set up Python 3.12 virtualenv + mlx-qwen3-asr + playwright + latest yt-dlp
 if [[ ! -x "$SIPHON_HOME/.venv/bin/mlx-qwen3-asr" ]]; then
-  echo "==> Installing mlx-qwen3-asr & playwright into $SIPHON_HOME/.venv..."
+  echo "==> Installing mlx-qwen3-asr, playwright, and yt-dlp into $SIPHON_HOME/.venv..."
   uv venv --python 3.12 "$SIPHON_HOME/.venv"
-  uv pip install --python "$SIPHON_HOME/.venv/bin/python" mlx-qwen3-asr playwright
+  uv pip install --python "$SIPHON_HOME/.venv/bin/python" -U mlx-qwen3-asr playwright yt-dlp
 else
-  echo "==> Ensuring playwright is installed in $SIPHON_HOME/.venv..."
-  uv pip install --python "$SIPHON_HOME/.venv/bin/python" playwright >/dev/null
+  echo "==> Ensuring playwright and latest yt-dlp are installed in $SIPHON_HOME/.venv..."
+  uv pip install --python "$SIPHON_HOME/.venv/bin/python" -U playwright yt-dlp >/dev/null
 fi
 
 # 3. Download latest Apple Silicon wx_channels_download release (if missing)

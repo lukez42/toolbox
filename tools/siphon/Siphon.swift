@@ -2398,6 +2398,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self = self else { return }
             if let s = status {
                 self.linkStatusLbl.stringValue = s
+                self.linkStatusLbl.toolTip = s
                 self.linkStatusLbl.textColor = color
             }
             if let p = pct {
@@ -3395,7 +3396,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         var args = [
             mediaURL.path,
             "--model", modelRepo,
-            "--language", "Chinese",
             "--context", autoCtx,
             "-o", tDir.path,
             "-f", withSrt ? "all" : "txt",
