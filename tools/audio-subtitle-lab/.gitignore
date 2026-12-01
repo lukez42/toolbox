@@ -1,0 +1,30 @@
+# macOS
+.DS_Store
+
+# Audio / subtitle files
+audio.MP3
+audio.srt
+chatgpt_merged_abs.srt
+
+# Python / venvs / caches
+venv/
+.venv/
+.env
+__pycache__/
+*.pyc
+
+# Logs / temp
+*.log
+*.tmp
+
+# Segments (generated)
+segments/audio_parts/
+segments/srt_whisper/
+segments/corrected/
+segments/srt_abs/
+segments/srt_parts/
+# ↑ Remove the line above if you want to VERSION split SRTs too
+
+# Model caches (if any)
+.whisper/
+faster-whisper/

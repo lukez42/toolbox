@@ -1,0 +1,79 @@
+Instructions for an LLM to execute and generate code for LinkedIn employment data extraction:
+
+1. **Input Handling**:
+   - Read a CSV file containing LinkedIn profile URLs for each person. The CSV should have at least a column with LinkedIn URLs (e.g., named "linkedin_url").
+   - Validate the presence of the LinkedIn URL column in the CSV.
+
+2. **Browser Automation**:
+   - Since LinkedIn has robust anti-scraping measures (HTTP 999 status codes, bot detection, rate limiting, and login requirements), use a browser automation tool (e.g., Selenium with Python) to simulate human interaction.
+   - Open a web browser (e.g., Chrome) and log in to LinkedIn using provided credentials (assume credentials are securely provided or prompt for them).
+   - For each valid LinkedIn URL in the CSV:
+     - Open the URL in the browser.
+     - Handle potential issues like HTTP 999 errors, rate limits, or login prompts by implementing delays, retries, or re-authentication as needed.
+
+3. **Data Extraction**:
+   - Navigate to the "Experience" section of each LinkedIn profile.
+   - Extract the latest employment information, including:
+     - **Role**: The job title of the most recent position.
+     - **Company**: The company name associated with the most recent position.
+     - **Start Date**: The start date of the most recent position (e.g., "Jan 2023").
+     - **End Date**: The end date of the most recent position (e.g., "Present" or a specific date like "Dec 2024").
+     - **Employment Type**: The type of employment (e.g., "Full-time," "Part-time," "Contract," etc.).
+     - **Currently Employed**: Determine if the person is currently employed based on the End Date:
+       - If End Date is "Present," set Currently Employed to "Yes."
+       - Otherwise, set Currently Employed to "No."
+
+4. **Data Processing**:
+   - Create new columns in the dataset for:
+     - Role
+     - Company
+     - Start Date
+     - End Date
+     - Employment Type
+     - Currently Employed
+   - For each person:
+     - If the LinkedIn URL is valid and employment data is successfully extracted, populate the new columns with the corresponding information.
+     - If the LinkedIn URL is invalid, missing, or data cannot be extracted (e.g., private profile or no employment info), skip the row and leave the new columns blank or null for that person.
+
+5. **Output**:
+   - Append the new columns to the original CSV dataset.
+   - Save the updated dataset as a new CSV file.
+   - Provide the updated CSV file for download (e.g., write it to a local file or return it as a downloadable output in the environment).
+
+6. **Error Handling**:
+   - Handle cases where:
+     - The LinkedIn profile is inaccessible (e.g., private, deleted, or requires login).
+     - The Experience section is missing or empty.
+     - The browser automation fails due to rate limits or bot detection.
+   - Log errors for each problematic URL and continue processing the next URL.
+
+7. **Implementation Notes**:
+   - Use Python with libraries like `pandas` for CSV handling and `selenium` for browser automation.
+   - Implement random delays (e.g., 2-5 seconds between requests) to mimic human behavior and avoid rate limiting.
+   - Ensure the code handles LinkedIn’s dynamic page structure by using robust selectors (e.g., CSS selectors or XPath) to locate the Experience section and relevant fields.
+   - If login credentials are required, prompt the user to input them securely or use environment variables.
+   - Validate the extracted data for consistency (e.g., check that dates are in a recognizable format).
+
+8. **Output Format**:
+   - The output CSV should retain all original columns from the input CSV and append the new columns: Role, Company, Start Date, End Date, Employment Type, and Currently Employed.
+   - Example output row:
+     ```
+     name,linkedin_url,Role,Company,Start Date,End Date,Employment Type,Currently Employed
+     John Doe,https://www.linkedin.com/in/johndoe,Software Engineer,Tech Corp,Jan 2023,Present,Full-time,Yes
+     Jane Smith,, , , , , , 
+     ```
+
+9. **Constraints**:
+   - Do not attempt to bypass LinkedIn’s anti-scraping measures with unauthorized methods (e.g., no proxy rotation or user-agent spoofing beyond basic browser automation).
+   - Respect LinkedIn’s terms of service and only access publicly available data or data accessible with provided credentials.
+   - If a profile requires a connection or additional permissions, skip it and log the issue.
+
+10. **Deliverable**:
+    - Generate a Python script that performs the above tasks.
+    - The script should:
+      - Read the input CSV.
+      - Automate browser interaction to extract data.
+      - Append new columns with extracted data.
+      - Save the updated CSV.
+      - Provide error logging for debugging.
+    - Wrap the script in an `<xaiArtifact>` tag with appropriate attributes (e.g., `contentType="text/python"`).

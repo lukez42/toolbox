@@ -1,0 +1,832 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>MindMap Engine — Render Markdown Instantly</title>
+    <style>
+        /* --- Apple HIG Theming --- */
+        :root {
+            --bg-color: #FFFFFF; /* Pure white for cleaner exports and lighter feel */
+            --text-primary: #1C1C1E;
+        }
+
+        /* Seamless Dark Mode Adaptation */
+        @media (prefers-color-scheme: dark) {
+            :root {
+                --bg-color: #121212; 
+                --text-primary: #E5E5EA;
+            }
+        }
+
+        * { box-sizing: border-box; }
+
+        body {
+            margin: 0;
+            padding: 0;
+            background-color: var(--bg-color);
+            color: var(--text-primary);
+            font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            overflow: hidden; /* Prevent native scrolling, handle via SVG */
+            touch-action: none;
+            -webkit-user-select: none;
+            user-select: none;
+        }
+
+        #mindmap-container {
+            width: 100vw;
+            height: 100vh;
+            position: absolute;
+            top: 0;
+            left: 0;
+        }
+
+        #mindmap-svg {
+            width: 100%;
+            height: 100%;
+            display: block;
+            cursor: grab;
+        }
+
+        #mindmap-svg:active {
+            cursor: grabbing;
+        }
+
+        /* D3-Style Hardware-Accelerated Animations */
+        .ready .node-g {
+            transition: transform 0.35s cubic-bezier(0.2, 0.8, 0.2, 1), opacity 0.35s cubic-bezier(0.2, 0.8, 0.2, 1);
+        }
+        .ready .link-path {
+            transition: d 0.35s cubic-bezier(0.2, 0.8, 0.2, 1), opacity 0.35s cubic-bezier(0.2, 0.8, 0.2, 1);
+        }
+        .ready .toggle-group circle {
+            transition: fill 0.35s ease, transform 0.2s ease;
+        }
+
+        .node-text {
+            font-size: 20px; /* Increased font size for better native scale */
+            font-weight: 400; /* Regular weight, slightly thinner than 500 */
+            pointer-events: none;
+        }
+
+        .hidden {
+            opacity: 0 !important;
+            pointer-events: none !important;
+        }
+
+        .toggle-group {
+            cursor: pointer;
+            -webkit-tap-highlight-color: transparent;
+        }
+        .toggle-group:active circle:not([fill="transparent"]) {
+            transform: scale(0.85); /* Spring tap feedback */
+        }
+
+        /* --- Floating Action Buttons --- */
+        #btn-bar {
+            position: fixed;
+            bottom: 40px;
+            right: 24px;
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+            align-items: flex-end;
+            z-index: 200;
+        }
+
+        .fab {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            border: none;
+            border-radius: 24px;
+            padding: 14px 22px;
+            font-size: 15px;
+            font-weight: 600;
+            cursor: pointer;
+            font-family: inherit;
+            transition: transform 0.2s cubic-bezier(0.2, 0.8, 0.2, 1), box-shadow 0.2s, background 0.2s;
+            white-space: nowrap;
+        }
+        .fab:active { transform: scale(0.93); }
+
+        #export-btn {
+            background: #007AFF;
+            color: #fff;
+            box-shadow: 0 4px 14px rgba(0, 122, 255, 0.35);
+        }
+        #export-btn:active { background: #0056b3; }
+
+        #input-toggle-btn {
+            background: #1C1C1E;
+            color: #fff;
+            box-shadow: 0 4px 14px rgba(0,0,0,0.25);
+        }
+        @media (prefers-color-scheme: dark) {
+            #input-toggle-btn { background: #3A3A3C; }
+        }
+        #input-toggle-btn:active { background: #333; }
+
+        /* --- Input Panel --- */
+        #input-panel {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100vw;
+            height: 100vh;
+            z-index: 300;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            pointer-events: none;
+            opacity: 0;
+            transition: opacity 0.3s ease;
+        }
+        #input-panel.open {
+            pointer-events: all;
+            opacity: 1;
+        }
+
+        #input-backdrop {
+            position: absolute;
+            inset: 0;
+            background: rgba(0,0,0,0.45);
+            backdrop-filter: blur(6px);
+            -webkit-backdrop-filter: blur(6px);
+        }
+
+        #input-card {
+            position: relative;
+            z-index: 1;
+            width: min(680px, 92vw);
+            max-height: 88vh;
+            background: rgba(28, 28, 30, 0.92);
+            border: 1px solid rgba(255,255,255,0.10);
+            border-radius: 20px;
+            padding: 28px;
+            display: flex;
+            flex-direction: column;
+            gap: 16px;
+            box-shadow: 0 32px 80px rgba(0,0,0,0.6);
+            transform: translateY(20px) scale(0.97);
+            transition: transform 0.35s cubic-bezier(0.2, 0.8, 0.2, 1);
+        }
+        #input-panel.open #input-card {
+            transform: translateY(0) scale(1);
+        }
+
+        #input-card h2 {
+            margin: 0;
+            font-size: 17px;
+            font-weight: 600;
+            color: #fff;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+        #input-card h2 span.subtitle {
+            font-size: 13px;
+            font-weight: 400;
+            color: rgba(255,255,255,0.45);
+            margin-left: 4px;
+        }
+
+        #md-input {
+            flex: 1;
+            min-height: 320px;
+            max-height: 52vh;
+            background: rgba(255,255,255,0.06);
+            border: 1px solid rgba(255,255,255,0.12);
+            border-radius: 12px;
+            padding: 16px;
+            color: #E5E5EA;
+            font-family: "SF Mono", "Fira Code", "Menlo", monospace;
+            font-size: 13px;
+            line-height: 1.65;
+            resize: vertical;
+            outline: none;
+            caret-color: #007AFF;
+            transition: border-color 0.2s;
+        }
+        #md-input:focus {
+            border-color: rgba(0, 122, 255, 0.6);
+        }
+        #md-input::placeholder {
+            color: rgba(255,255,255,0.25);
+        }
+
+        .hint-row {
+            display: flex;
+            gap: 10px;
+            flex-wrap: wrap;
+        }
+        .hint-chip {
+            background: rgba(255,255,255,0.07);
+            border: 1px solid rgba(255,255,255,0.1);
+            border-radius: 8px;
+            padding: 5px 10px;
+            font-size: 12px;
+            color: rgba(255,255,255,0.45);
+            font-family: "SF Mono", "Fira Code", monospace;
+        }
+
+        #panel-actions {
+            display: flex;
+            gap: 10px;
+            justify-content: flex-end;
+        }
+
+        .panel-btn {
+            border: none;
+            border-radius: 12px;
+            padding: 12px 22px;
+            font-size: 15px;
+            font-weight: 600;
+            cursor: pointer;
+            font-family: inherit;
+            transition: transform 0.15s ease, background 0.15s;
+        }
+        .panel-btn:active { transform: scale(0.94); }
+
+        #btn-cancel {
+            background: rgba(255,255,255,0.08);
+            color: rgba(255,255,255,0.7);
+        }
+        #btn-cancel:hover { background: rgba(255,255,255,0.13); }
+
+        #btn-render {
+            background: #007AFF;
+            color: #fff;
+            box-shadow: 0 4px 14px rgba(0,122,255,0.4);
+        }
+        #btn-render:hover { background: #0A84FF; }
+
+    </style>
+</head>
+<body>
+
+<div id="mindmap-container">
+    <svg id="mindmap-svg">
+        <g id="main-group"></g>
+    </svg>
+</div>
+
+<!-- Floating Action Bar -->
+<div id="btn-bar">
+    <button class="fab" id="export-btn" onclick="exportPNG()">⬇ Export PNG</button>
+    <button class="fab" id="input-toggle-btn" onclick="toggleInputPanel()">✏️ Edit Markdown</button>
+</div>
+
+<!-- Input Panel -->
+<div id="input-panel">
+    <div id="input-backdrop" onclick="toggleInputPanel()"></div>
+    <div id="input-card">
+        <h2>✏️ Markdown Input <span class="subtitle">— paste your content below</span></h2>
+        <div class="hint-row">
+            <span class="hint-chip">## Section</span>
+            <span class="hint-chip">- Item</span>
+            <span class="hint-chip">&nbsp;&nbsp;- Sub-item</span>
+            <span class="hint-chip">&nbsp;&nbsp;&nbsp;&nbsp;- Deep leaf</span>
+        </div>
+        <textarea id="md-input" spellcheck="false" placeholder="## 🎯 My Topic&#10;- Branch One&#10;  - Sub-item A&#10;  - Sub-item B&#10;- Branch Two&#10;  - Sub-item C&#10;## 🔑 Key Points&#10;- Point one&#10;- Point two"></textarea>
+        <div id="panel-actions">
+            <button class="panel-btn" id="btn-cancel" onclick="toggleInputPanel()">Cancel</button>
+            <button class="panel-btn" id="btn-render" onclick="applyInput()">⚡ Render Mind Map</button>
+        </div>
+    </div>
+</div>
+
+
+
+<script>
+    /**
+     * ResAI Native Mind Map Engine - Floating Text Edition
+     * Box-less structure, intelligent text spacing, hardware-accelerated animations.
+     */
+
+    // --- 1. Syntax Parser (Markdown -> Abstract Syntax Tree) ---
+    function parseTextToAST(text) {
+        const lines = text.split('\n');
+        // Virtual root serves as the origin anchor point (the tiny left-most circle)
+        const root = { id: 'root', text: '', isVirtualRoot: true, children: [], expanded: true, level: 0 };
+        const stack = [{ node: root, depth: -1 }];
+        let idCounter = 1;
+
+        for (const line of lines) {
+            if (line.trim().length === 0) continue;
+            
+            let depth, content;
+            const hMatch = line.match(/^(#{1,6})\s+(.*)$/);
+            if (hMatch) {
+                depth = 0; // Top level categories
+                content = hMatch[2];
+            } else {
+                const listMatch = line.match(/^(\s*)-\s+(.*)$/);
+                if (listMatch) {
+                    depth = Math.floor(listMatch[1].length / 2) + 1;
+                    content = listMatch[2];
+                } else {
+                    const fallbackMatch = line.match(/^(\s*)(.*)$/);
+                    depth = Math.floor(fallbackMatch[1].length / 2) + 1;
+                    content = fallbackMatch[2];
+                }
+            }
+            
+            const node = { id: `node_${idCounter++}`, text: content, children: [], expanded: true };
+            
+            while (stack.length > 1 && stack[stack.length - 1].depth >= depth) {
+                stack.pop();
+            }
+            
+            const parent = stack[stack.length - 1].node;
+            node.level = parent.level + 1;
+            parent.children.push(node);
+            stack.push({ node, depth });
+        }
+        return root;
+    }
+
+    // --- 2. Initial Setup & Virtual DOM Construction ---
+    const svgNs = 'http://www.w3.org/2000/svg';
+    const HIG_COLORS = ['#007AFF', '#34C759', '#FF9500', '#FF2D55', '#5856D6', '#AF52DE'];
+    const svg = document.getElementById('mindmap-svg');
+    const g = document.getElementById('main-group');
+    let astRoot;
+
+    function setupTree(node, parent) {
+        node.parent = parent;
+        node.children.forEach(c => setupTree(c, node));
+    }
+
+    function assignColors(node, inheritedColor) {
+        if (node.level === 1) {
+            node.color = HIG_COLORS[node.index % HIG_COLORS.length];
+        } else {
+            node.color = inheritedColor || '#007AFF'; // Base fallback
+        }
+        node.children.forEach((c, i) => {
+            c.index = i;
+            assignColors(c, node.color);
+        });
+    }
+
+    function buildDOM(node, gNodes, gLinks) {
+        // Link Element
+        if (node.parent) {
+            const path = document.createElementNS(svgNs, 'path');
+            path.setAttribute('class', 'link-path');
+            path.setAttribute('fill', 'none');
+            path.setAttribute('stroke', node.color);
+            path.setAttribute('stroke-width', '2');
+            node.linkDom = path;
+            gLinks.appendChild(path);
+        }
+        
+        // Node Element
+        const nodeG = document.createElementNS(svgNs, 'g');
+        nodeG.setAttribute('class', 'node-g');
+        
+        if (node.isVirtualRoot) {
+            // Main origin circle
+            const circle = document.createElementNS(svgNs, 'circle');
+            circle.setAttribute('r', 8); // Largest circle at the root
+            circle.setAttribute('fill', 'var(--bg-color)');
+            circle.setAttribute('stroke', '#007AFF');
+            circle.setAttribute('stroke-width', '2');
+            nodeG.appendChild(circle);
+            
+            node.toggleCircle = circle;
+        } else {
+            // Text Label
+            const textEl = document.createElementNS(svgNs, 'text');
+            textEl.textContent = node.text;
+            textEl.setAttribute('fill', 'var(--text-primary)');
+            textEl.setAttribute('dominant-baseline', 'central');
+            textEl.setAttribute('text-anchor', 'start');
+            textEl.setAttribute('class', 'node-text');
+            nodeG.appendChild(textEl);
+            node.textEl = textEl;
+            
+            // Interactive Toggle Circle (Only if it has children)
+            if (node.children.length > 0) {
+                const toggleG = document.createElementNS(svgNs, 'g');
+                toggleG.setAttribute('class', 'toggle-group');
+                
+                const touch = document.createElementNS(svgNs, 'circle');
+                touch.setAttribute('r', 22); // HIG minimum hit target
+                touch.setAttribute('fill', 'transparent');
+                toggleG.appendChild(touch);
+                
+                const circle = document.createElementNS(svgNs, 'circle');
+                // Dynamically decrement circle radius down the tree
+                const radius = Math.max(3, 8 - node.level * 1.5);
+                circle.setAttribute('r', radius);
+                circle.setAttribute('fill', 'var(--bg-color)');
+                circle.setAttribute('stroke', node.color);
+                circle.setAttribute('stroke-width', '2');
+                node.toggleCircle = circle;
+                toggleG.appendChild(circle);
+                
+                const handleToggle = (e) => {
+                    e.preventDefault(); e.stopPropagation();
+                    node.expanded = !node.expanded;
+                    updateLayout();
+                };
+                
+                toggleG.addEventListener('mousedown', handleToggle);
+                toggleG.addEventListener('touchstart', handleToggle, {passive: false});
+                
+                node.toggleG = toggleG;
+                nodeG.appendChild(toggleG);
+            }
+        }
+        
+        node.dom = nodeG;
+        gNodes.appendChild(nodeG);
+        
+        node.children.forEach(c => buildDOM(c, gNodes, gLinks));
+    }
+
+    // --- 3. Layout Mathematics ---
+    function measureTextDOM(node) {
+        if (node.isVirtualRoot) {
+            node.textWidth = 0;
+        } else {
+            node.textWidth = node.textEl.getComputedTextLength();
+            if (node.toggleG) {
+                node.toggleG.setAttribute('transform', `translate(${node.textWidth + 14}, 0)`);
+            }
+        }
+        node.children.forEach(measureTextDOM);
+    }
+
+    function layoutNodes(node, x, yStart) {
+        node.x = x;
+        if (!node.expanded || node.children.length === 0) {
+            node.y = yStart + 28 / 2;
+            return yStart + 28;
+        }
+        
+        let gap = node.children.every(c => c.children.length === 0) ? 4 : 12;
+        let offset = node.isVirtualRoot ? 120 : node.textWidth + 120;
+        let childX = x + offset;
+        
+        let currentY = yStart;
+        node.children.forEach((c, i) => {
+            currentY = layoutNodes(c, childX, currentY);
+            if (i < node.children.length - 1) {
+                currentY += gap;
+            }
+        });
+        
+        // Center the parent exactly between its top-most and bottom-most child
+        node.y = (node.children[0].y + node.children[node.children.length - 1].y) / 2;
+        
+        return Math.max(currentY, yStart + 28);
+    }
+
+    // --- 4. Render & Hardware-Accelerated DOM Sync ---
+    function updateLayout() {
+        layoutNodes(astRoot, 0, 0);
+        updateDOM(astRoot, true, astRoot.x, astRoot.y);
+    }
+
+    function updateDOM(node, isVisible, parentX, parentY) {
+        // If hidden, nodes physically retreat to parent's active coordinates
+        const targetX = isVisible ? node.x : parentX;
+        const targetY = isVisible ? node.y : parentY;
+        
+        // D3-style CSS-driven coordinate interpolation
+        node.dom.setAttribute('transform', `translate(${targetX}, ${targetY})`);
+        
+        if (isVisible) node.dom.classList.remove('hidden');
+        else node.dom.classList.add('hidden');
+        
+        if (node.linkDom) {
+            if (isVisible) {
+                // Bezier flows organically from toggle circle to child's edge
+                let startX, startY, endX, endY;
+                if (node.parent.isVirtualRoot) {
+                    startX = parentX + 10;
+                    startY = parentY;
+                } else {
+                    startX = parentX + node.parent.textWidth + 14;
+                    startY = parentY;
+                }
+                endX = targetX - 10;
+                endY = targetY;
+                
+                const midX = (startX + endX) / 2;
+                node.linkDom.setAttribute('d', `M ${startX} ${startY} C ${midX} ${startY}, ${midX} ${endY}, ${endX} ${endY}`);
+                node.linkDom.classList.remove('hidden');
+            } else {
+                // Retract into a dimensionless point exactly at parent's anchor
+                let pX;
+                if (node.parent.isVirtualRoot) {
+                    pX = parentX + 10;
+                } else {
+                    pX = parentX + node.parent.textWidth + 14;
+                }
+                const pY = parentY;
+                node.linkDom.setAttribute('d', `M ${pX} ${pY} C ${pX} ${pY}, ${pX} ${pY}, ${pX} ${pY}`);
+                node.linkDom.classList.add('hidden');
+            }
+        }
+        
+        if (node.toggleCircle) {
+            if (node.expanded) {
+                node.toggleCircle.setAttribute('fill', 'var(--bg-color)');
+            } else {
+                node.toggleCircle.setAttribute('fill', node.color);
+            }
+        }
+        
+        // Waterfall visibility: children only visible if parent is visible AND expanded
+        const childrenVisible = isVisible && node.expanded;
+        node.children.forEach(child => updateDOM(child, childrenVisible, targetX, targetY));
+    }
+
+    // --- 5. Interactivity (Pan & Zoom) ---
+    let transform = { x: 0, y: window.innerHeight / 2, scale: 1 };
+    let isDragging = false, startX, startY, initialPinchDist = null, initialScale = 1;
+
+    function updateTransform() {
+        g.setAttribute('transform', `translate(${transform.x}, ${transform.y}) scale(${transform.scale})`);
+    }
+
+    svg.addEventListener('mousedown', e => {
+        isDragging = true;
+        startX = e.clientX - transform.x;
+        startY = e.clientY - transform.y;
+    });
+    window.addEventListener('mousemove', e => {
+        if (!isDragging) return;
+        transform.x = e.clientX - startX;
+        transform.y = e.clientY - startY;
+        updateTransform();
+    });
+    window.addEventListener('mouseup', () => isDragging = false);
+
+    svg.addEventListener('wheel', e => {
+        e.preventDefault();
+        const zoom = Math.exp((e.deltaY < 0 ? 1 : -1) * 0.001 * 50);
+        transform.x = e.clientX - (e.clientX - transform.x) * zoom;
+        transform.y = e.clientY - (e.clientY - transform.y) * zoom;
+        transform.scale *= zoom;
+        updateTransform();
+    }, { passive: false });
+
+    svg.addEventListener('touchstart', e => {
+        if (e.touches.length === 1) {
+            isDragging = true;
+            startX = e.touches[0].clientX - transform.x;
+            startY = e.touches[0].clientY - transform.y;
+        } else if (e.touches.length === 2) {
+            isDragging = false;
+            initialPinchDist = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+            initialScale = transform.scale;
+        }
+    }, { passive: false });
+    svg.addEventListener('touchmove', e => {
+        e.preventDefault();
+        if (e.touches.length === 1 && isDragging) {
+            transform.x = e.touches[0].clientX - startX;
+            transform.y = e.touches[0].clientY - startY;
+            updateTransform();
+        } else if (e.touches.length === 2 && initialPinchDist) {
+            const dist = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+            const zoom = dist / initialPinchDist;
+            const cX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+            const cY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+            const ratio = (initialScale * zoom) / transform.scale;
+            transform.x = cX - (cX - transform.x) * ratio;
+            transform.y = cY - (cY - transform.y) * ratio;
+            transform.scale = initialScale * zoom;
+            updateTransform();
+        }
+    }, { passive: false });
+    svg.addEventListener('touchend', e => {
+        if (e.touches.length < 2) initialPinchDist = null;
+        if (e.touches.length === 0) isDragging = false;
+    }, { passive: false });
+
+    // --- 6. Export Pipeline ---
+    function exportPNG() {
+        const originalTransform = g.getAttribute('transform');
+        g.setAttribute('transform', ''); // Strip live panning offsets
+        const bbox = g.getBBox();
+        g.setAttribute('transform', originalTransform); // Restore live view
+        
+        const svgClone = svg.cloneNode(true);
+        const gClone = svgClone.querySelector('#main-group');
+        gClone.setAttribute('transform', ''); // Clean transform for export
+        
+        // Trim down to a tighter, cleaner bounding box
+        const padding = 50;
+        const logicalWidth = bbox.width + padding * 2;
+        const logicalHeight = bbox.height + padding * 2;
+        
+        // ViewBox maintains the logical coordinate system
+        const vX = bbox.x - padding;
+        const vY = bbox.y - padding;
+        
+        // Dynamically reverse-engineered sizing mechanism:
+        // The reference software dynamically calculates scale to target a baseline ultra-high resolution width (e.g. 2518px).
+        // This ensures the export is always perfectly crisp regardless of the native DOM layout size.
+        const targetWidth = 2518;
+        const exportScale = targetWidth / logicalWidth;
+        const physicalWidth = Math.round(logicalWidth * exportScale);
+        const physicalHeight = Math.round(logicalHeight * exportScale);
+        
+        svgClone.setAttribute('width', physicalWidth);
+        svgClone.setAttribute('height', physicalHeight);
+        svgClone.setAttribute('viewBox', `${vX} ${vY} ${logicalWidth} ${logicalHeight}`);
+        svgClone.classList.remove('ready'); // Disable transitions for export
+        
+        // Force light mode for professional, clean exports matching the reference design
+        const styleStr = `
+            :root {
+                --bg-color: #FFFFFF;
+                --text-primary: #1C1C1E;
+            }
+            svg { background-color: var(--bg-color); font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif; }
+            .node-text { font-size: 20px; font-weight: 400; }
+            .hidden { opacity: 0 !important; visibility: hidden; }
+        `;
+        
+        const styleEl = document.createElement('style');
+        styleEl.textContent = styleStr;
+        svgClone.insertBefore(styleEl, svgClone.firstChild);
+        
+        const svgStr = new XMLSerializer().serializeToString(svgClone);
+        const canvas = document.createElement('canvas');
+        canvas.width = physicalWidth;
+        canvas.height = physicalHeight;
+        const ctx = canvas.getContext('2d');
+        
+        const img = new Image();
+        const blob = new Blob([svgStr], { type: 'image/svg+xml;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        
+        img.onload = () => {
+            ctx.drawImage(img, 0, 0);
+            URL.revokeObjectURL(url);
+            
+            // Auto-trigger native file download instead of a manual overlay
+            canvas.toBlob((pngBlob) => {
+                const downloadUrl = URL.createObjectURL(pngBlob);
+                const a = document.createElement('a');
+                a.href = downloadUrl;
+                a.download = 'mindmap.png';
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+                URL.revokeObjectURL(downloadUrl);
+                
+                // Show brief success feedback on the button
+                const btn = document.getElementById('export-btn');
+                const origText = btn.innerText;
+                btn.innerText = 'Saved!';
+                setTimeout(() => btn.innerText = origText, 2000);
+            }, 'image/png');
+        };
+        img.src = url;
+    }
+
+    // --- API Exposure ---
+    window.renderMindmap = function(markdownText) {
+        // Reset canvas
+        g.innerHTML = '';
+        currentMarkdown = markdownText; // Keep in sync with the input panel
+        
+        astRoot = parseTextToAST(markdownText);
+        setupTree(astRoot, null);
+        
+        astRoot.children.forEach((c, i) => { c.index = i; assignColors(c); });
+        astRoot.color = '#007AFF'; // Virtual root color
+
+        const gLinks = document.createElementNS(svgNs, 'g');
+        const gNodes = document.createElementNS(svgNs, 'g');
+        g.appendChild(gLinks);
+        g.appendChild(gNodes);
+        
+        buildDOM(astRoot, gNodes, gLinks);
+        
+        measureTextDOM(astRoot);
+        layoutNodes(astRoot, 0, 0);
+        updateDOM(astRoot, true, astRoot.x, astRoot.y);
+        
+        const bbox = g.getBBox();
+        const screenW = window.innerWidth;
+        const screenH = window.innerHeight;
+        
+        let scaleW = 1, scaleH = 1;
+        const screenPadding = 80;
+        
+        if (bbox.width > 0 && bbox.width + screenPadding * 2 > screenW) {
+            scaleW = screenW / (bbox.width + screenPadding * 2);
+        }
+        if (bbox.height > 0 && bbox.height + screenPadding * 2 > screenH) {
+            scaleH = screenH / (bbox.height + screenPadding * 2);
+        }
+        
+        let initialScale = Math.max(0.15, Math.min(1, scaleW, scaleH));
+        
+        let startX = (screenW - bbox.width * initialScale) / 2 - bbox.x * initialScale;
+        let startY = (screenH - bbox.height * initialScale) / 2 - bbox.y * initialScale;
+        
+        transform = { x: startX, y: startY, scale: initialScale };
+        updateTransform();
+        
+        setTimeout(() => svg.classList.add('ready'), 50);
+    };
+
+    // --- Ignition ---
+    window.onload = () => {
+        renderMindmap(`## 🎥 视频核心精华提取
+- 数据驱动的爆品研发系统
+  - 需求洞察：APP/小程序沉淀订单数据，分析城市口味、复购、价格动销
+  - 配方研发：原料风味数字化，结合数据排列组合新配方
+  - 赛马机制：2-3个小团队同方向独立研发，每周产出5-6款样品
+  - 盲测与内部投票："高味蕾员工"量化盲测+内部员工投票
+  - 市场验证：部分门店试卖，一周推广期，销量不达标下架
+- 高效稳定的门店运营系统
+  - 人员极简：配方标准化，兼职一周上手，店长仅执行
+  - 系统闭环管理
+    - 排班：系统根据历史数据自动生成
+    - 订货：系统预测需求自动下单，店长不可改
+    - 品控：咖啡机联网，系统远程监控出液、设备状态
+  - 智能选址：与外卖平台合作，追踪消费行为选址
+- 成本控制的供应链系统
+  - 压缩门店成本：20-50平快取店，不依赖旺铺，租金大降
+  - 去除中间环节：大规模采购直接与产地签长期大单
+  - 自建加工环节：自建烘焙工厂，掌控原料加工环节
+## 📅 分模块实施计划
+- 数据驱动的菜品研发模块
+  - 步骤1：搭建订单数据中台，所有订单走自有渠道（1个月）
+  - 步骤2：分析数据，挖掘口味偏好、复购率、价格敏感度（持续）
+  - 步骤3：组建小型研发小组，拆解食材风味量化指标（2周/款）
+  - 步骤4：内部赛马，各小组周产3-5款，盲测打分（1周/轮）
+  - 步骤5：内部员工投票选品，部分门店试卖（3天）
+  - 步骤6：跟踪试卖数据，决策是否全渠道推广（1周）
+- 极简高效的门店运营模块
+  - 步骤1：菜品标准化，拆解为固定步骤、用量（2个月）
+  - 步骤2：人员培训，制定标准化操作手册（1周/人）
+  - 步骤3：系统搭建：排班+自动订货+智能品控（2个月）
+  - 步骤4：智能选址，与外卖平台合作分析消费数据（持续）
+- 成本优化的供应链模块
+  - 步骤1：门店模型优化，采用小型快取店/档口模式（3个月）
+  - 步骤2：供应商直连，核心食材签长期直供协议（2个月）
+  - 步骤3：自建/合作中央厨房，预制高频标准化菜品（3-6个月）
+  - 步骤4：物流优化，根据订货数据规划集中配送路线（2个月）
+## ✅ 关键成功因素
+- 数据沉淀：坚持自有渠道订单，积累消费数据
+- 系统投入：前期投入系统研发、标准化建设，后期摊薄成本
+- 极致标准化：菜品、操作、品控标准化，减少人工依赖`);
+    };
+
+    // --- Input Panel Logic ---
+    let currentMarkdown = ''; // Track what's currently rendered
+
+    function toggleInputPanel() {
+        const panel = document.getElementById('input-panel');
+        const textarea = document.getElementById('md-input');
+        const isOpen = panel.classList.contains('open');
+
+        if (!isOpen) {
+            // Pre-fill with whatever is currently rendered
+            textarea.value = currentMarkdown;
+            panel.classList.add('open');
+            // Focus after transition starts
+            setTimeout(() => textarea.focus(), 80);
+        } else {
+            panel.classList.remove('open');
+        }
+    }
+
+    function applyInput() {
+        const raw = document.getElementById('md-input').value.trim();
+        if (!raw) return;
+        svg.classList.remove('ready'); // Reset transitions for fresh render
+        currentMarkdown = raw;
+        renderMindmap(raw);
+        document.getElementById('input-panel').classList.remove('open');
+    }
+
+    // Keyboard shortcut: Cmd+Enter or Ctrl+Enter to render
+    document.addEventListener('keydown', (e) => {
+        if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+            const panel = document.getElementById('input-panel');
+            if (panel.classList.contains('open')) {
+                e.preventDefault();
+                applyInput();
+            }
+        }
+        if (e.key === 'Escape') {
+            document.getElementById('input-panel').classList.remove('open');
+        }
+    });
+</script>
+
+</body>
+</html>
