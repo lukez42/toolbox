@@ -1,0 +1,186 @@
+# Siphon
+
+<p align="center">
+  <img src="assets/siphon_icon.png" alt="Siphon App Icon" width="144" />
+</p>
+
+**Siphon** is a native macOS menu bar app and headless CLI for Apple Silicon that captures WeChat Channels (微信视频号) videos locally and transcribes them into clean text and timestamped subtitles using **Qwen3-ASR on Apple MLX** — 100% locally, at $0 cost, with zero WeChat account-ban risk.
+
+---
+
+## Features
+
+- **Zero-ban-risk WeChat Channels capture:** Runs [`wx_channels_download`](https://github.com/ltaoo/wx_channels_download) locally with a **unique, private per-machine Root CA** (`LocalWeChatProxyCA`) generated on your Mac. No WeChat cookies, logins, or unofficial APIs are touched — you just watch a video in WeChat Desktop and click the injected download button.
+- **Fast local Apple Silicon transcription (MLX):** Uses `mlx-qwen3-asr` on the Metal GPU:
+  - **`Qwen3-ASR-1.7B` (Best Accuracy)** — ~12× real-time on M1 Max (a 7m45s video transcribes in ~38s).
+  - **`Qwen3-ASR-0.6B` (Fastest)** — ~25× real-time on M1 Max (a 4m07s video transcribes in ~10s).
+- **Multi-format output:** Generates `.txt` (plain transcript), `.srt` / `.vtt` (forced-aligned subtitles via `Qwen3-ForcedAligner-0.6B`), and `.json` (word/segment metadata).
+- **Native macOS Control Center UI:** Translucent `NSVisualEffectView` control panel + native menu bar icon with two selectable progress indicators:
+  - **Rising Liquid (`Wave`)**: Real-time liquid level rising inside the teardrop synced to `mlx-qwen3-asr` chunk progress.
+  - **Corner Dot (`Dot`)**: Subtle breathing dot indicator.
+- **Local file transcription:** Transcribe any local `.mp4`, `.mov`, `.m4a`, `.mp3`, `.wav`, or `.mkv` file directly from the app.
+- **Auto-clipboard copy:** Automatically copies the completed transcript to your clipboard (toggleable).
+- **Headless CLI mode:** Includes `scripts/watch_transcribe.py` if you prefer running the folder watcher in a terminal.
+
+---
+
+## Prerequisites
+
+- **Mac:** Apple Silicon (M1 / M2 / M3 / M4) running **macOS 14.0+**
+- **WeChat Desktop** (`/Applications/WeChat.app`) — only required for WeChat Channels capture (local file transcription works without it)
+- **Xcode Command Line Tools** (`swiftc`, `openssl`, `curl`)
+- **Homebrew** packages: `ffmpeg` (includes `ffprobe`) and `uv`
+
+Install prerequisites if you don't already have them:
+
+```bash
+xcode-select --install
+brew install ffmpeg uv
+```
+
+---
+
+## Install (One Command)
+
+From this directory (`tools/siphon/`):
+
+```bash
+./setup.sh
+```
+
+What `setup.sh` does:
+1. Verifies required CLI tools (`ffmpeg`, `ffprobe`, `uv`, `swiftc`, `openssl`, `curl`).
+2. Creates a Python 3.12 virtualenv at `~/Siphon/.venv` and installs `mlx-qwen3-asr`.
+3. Downloads the latest `darwin_arm64` release of `wx_channels_download` into `~/Siphon/tools/wx_channels_download/`.
+4. Generates a **unique private Root CA** (`LocalWeChatProxyCA`) with `chmod 600` on its private key (never shared, never committed).
+5. Writes `~/Siphon/tools/wx_channels_download/config.yaml` from [`config/wx_channels.example.yaml`](config/wx_channels.example.yaml).
+6. Compiles, ad-hoc signs, and registers **`/Applications/Siphon.app`**.
+
+> **Custom data directory:** Set `SIPHON_HOME=/path/to/dir ./setup.sh` to store runtime files somewhere other than `~/Siphon`.
+
+### Rebuilding the App Only
+
+After editing `Siphon.swift` or the icon, rebuild `/Applications/Siphon.app` without reinstalling dependencies:
+
+```bash
+./build_app.sh
+# or with a custom runtime data directory:
+./build_app.sh --data-dir /path/to/data
+```
+
+---
+
+## How to Use
+
+### 1. Launch Siphon
+
+Open **Siphon** via Spotlight (`⌘ Space` → `Siphon`) or `/Applications/Siphon.app`. The teardrop icon appears in your macOS menu bar and opens the control panel.
+
+### 2. First-Time Trust of Your Private Root CA (WeChat Capture Only)
+
+The first time you toggle **WeChat Capture** on, macOS will ask for your administrator password to trust your locally generated `LocalWeChatProxyCA` certificate in the System Keychain. This is a one-time setup on your Mac so `wx_channels_download` can inject the download button into WeChat Desktop's Channels player.
+
+### 3. Capture & Transcribe WeChat Channels Videos
+
+1. Toggle **WeChat Capture** **ON** in Siphon (Siphon automatically enables the local proxy while active and restores your Wi-Fi proxy settings when toggled off or quit).
+2. Open any video in **WeChat Desktop → Channels (视频号)**.
+3. Click the **Download** button inside the video player — it saves straight into `~/Siphon/inbox/`.
+4. Siphon detects the file automatically, shows live progress in the menu bar, writes `.txt` (+ optional `.srt` / `.vtt` / `.json`) into `~/Siphon/transcripts/`, and copies the text to your clipboard.
+
+> **First transcription note:** The first run downloads the `Qwen3-ASR` model weights from Hugging Face (~1.2 GB for `0.6B`, ~3.5 GB for `1.7B`) into `~/.cache/huggingface/`. Subsequent runs are completely offline and instant.
+
+### 4. Transcribe Any Local Audio/Video File
+
+Click **Transcribe File…** in the Siphon panel (or drop files directly into `~/Siphon/inbox/`).
+
+### 5. Headless CLI Mode (Optional)
+
+Run the folder watcher or transcribe individual files without the GUI:
+
+```bash
+# Watch ~/Siphon/inbox with the fast 0.6B model and generate SRT/VTT/JSON subtitles
+~/Siphon/.venv/bin/python scripts/watch_transcribe.py --watch --model 0.6b --srt
+
+# Transcribe a single file directly with the high-accuracy 1.7B model
+~/Siphon/.venv/bin/python scripts/watch_transcribe.py /path/to/video.mp4 --model 1.7b --srt
+```
+
+---
+
+## Data & Source Layout
+
+Source code stays in this repo; all runtime data, private keys, and outputs live cleanly in `~/Siphon/` (override with `SIPHON_HOME`):
+
+```text
+~/Siphon/
+├── .venv/                            # Python 3.12 + mlx-qwen3-asr
+├── inbox/                            # Drop folder & WeChat capture target
+├── transcripts/                      # Generated .txt, .srt, .vtt, .json files
+├── logs/                             # Capture & transcription logs
+├── settings.json                     # Persisted GUI preferences
+└── tools/wx_channels_download/
+    ├── wx_video_download             # arm64 binary (downloaded by setup.sh)
+    ├── config.yaml                   # Generated from config/wx_channels.example.yaml
+    └── certs/
+        ├── local_ca.pem              # Your machine's private Root CA cert
+        └── local_ca.key              # Private key (chmod 600, never leaves Mac)
+```
+
+### Repo Files (`tools/siphon/`)
+
+| File | Purpose |
+| :--- | :--- |
+| `Siphon.swift` | Native Cocoa menu bar app & Control Center panel |
+| `setup.sh` | One-command Apple Silicon bootstrapper |
+| `build_app.sh` | Compiles, signs, and registers `/Applications/Siphon.app` |
+| `config/wx_channels.example.yaml` | Safe config template for `wx_channels_download` |
+| `scripts/watch_transcribe.py` | Headless CLI folder watcher |
+| `scripts/render_icon.swift` | Pure CoreGraphics generator for `assets/siphon_icon.png` |
+| `assets/siphon_icon.png` & `SiphonIcon.icns` | App icon artwork and multi-resolution macOS icon bundle |
+
+---
+
+## Security & Privacy Notes
+
+- **Private per-machine CA:** Unlike tools that ship a hardcoded public Root CA key shared across all users, Siphon generates a fresh RSA-2048 CA on your machine (`LocalWeChatProxyCA`, `chmod 600` on `local_ca.key`) that never leaves your Mac.
+- **No credential caching:** Siphon never stores your macOS password or WeChat credentials.
+- **Clean proxy teardown:** Turning off WeChat Capture or quitting Siphon immediately stops the local proxy and resets macOS Wi-Fi web proxy settings.
+- **100% local inference:** Audio never leaves your machine — all ASR runs locally on Apple Silicon via MLX.
+
+---
+
+## Troubleshooting
+
+### Internet feels stuck after an unexpected crash while Capture was ON
+Reset your macOS Wi-Fi proxy manually:
+```bash
+networksetup -setwebproxystate Wi-Fi off
+networksetup -setsecurewebproxystate Wi-Fi off
+```
+
+### WeChat Channels video doesn't show the Download button
+1. Confirm **WeChat Capture** is toggled **ON** in Siphon.
+2. Verify `LocalWeChatProxyCA` is trusted in **Keychain Access → System** (or re-trust via CLI):
+   ```bash
+   sudo security add-trusted-cert -d -r trustRoot \
+     -k /Library/Keychains/System.keychain \
+     ~/Siphon/tools/wx_channels_download/certs/local_ca.pem
+   ```
+3. Fully quit and reopen WeChat Desktop after trusting the certificate.
+
+### Remove the Private Root CA Completely
+```bash
+sudo security delete-certificate -c "LocalWeChatProxyCA" /Library/Keychains/System.keychain
+```
+
+### Regenerate the App Icon from Source
+```bash
+swift scripts/render_icon.swift
+```
+
+---
+
+## Roadmap
+
+- Direct link paste for Douyin (watermark-free MP4/M4A), Xiaohongshu, Bilibili, and YouTube.
+- Optional local LLM post-processing (punctuation cleanup, summary, script rewrite, and platform compliance check).

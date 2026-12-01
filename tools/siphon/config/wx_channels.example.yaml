@@ -1,0 +1,27 @@
+# Template configuration for wx_channels_download (populated by setup.sh)
+download:
+  filenameTemplate: "{{filename}}_{{spec}}"
+  dir: "__INBOX_DIR__"
+  playDoneAudio: true
+  maxRunning: 3
+
+api:
+  protocol: "http"
+  hostname: "127.0.0.1"
+  port: 2022
+
+proxy:
+  enabled: true
+  system: true
+  hostname: "127.0.0.1"
+  port: 2023
+  skipInstallRootCert: false
+
+cert:
+  file: "__CERT_PEM__"
+  key: "__CERT_KEY__"
+  name: "LocalWeChatProxyCA"
+
+channels:
+  download:
+    defaultHighest: true

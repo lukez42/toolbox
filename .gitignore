@@ -1,0 +1,52 @@
+# macOS / OS metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Build artifacts & app bundles
+*.app/
+*.dmg
+*.pkg
+*.zip
+*.tar.gz
+.build/
+dist/
+build/
+
+# Python & Node environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+node_modules/
+
+# Secrets, private CAs & local configs
+.env
+.env.*
+*.key
+*.pem
+*.crt
+*.p12
+*.mobileprovision
+config.yaml
+settings.json
+pass.cache
+
+# Runtime data & media outputs
+logs/
+inbox/
+transcripts/
+downloads/
+*.mp4
+*.mov
+*.m4a
+*.mp3
+*.wav
+*.mkv
+*.srt
+*.vtt
+*.db
+*.sqlite
+*.sqlite3
