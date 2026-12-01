@@ -43,61 +43,85 @@ func adaptiveColor(light: NSColor, dark: NSColor) -> NSColor {
 }
 
 let ACCENT_TEAL = adaptiveColor(
-    light: NSColor(calibratedRed: 0.00, green: 0.48, blue: 0.50, alpha: 1.0),
-    dark:  NSColor(calibratedRed: 0.16, green: 0.85, blue: 0.82, alpha: 1.0)
+    light: NSColor(calibratedRed: 0.00, green: 0.45, blue: 0.48, alpha: 1.0),
+    dark:  NSColor(calibratedRed: 0.18, green: 0.88, blue: 0.84, alpha: 1.0)
 )
 let ACCENT_GOLD = adaptiveColor(
-    light: NSColor(calibratedRed: 0.72, green: 0.44, blue: 0.00, alpha: 1.0),
-    dark:  NSColor(calibratedRed: 0.98, green: 0.76, blue: 0.32, alpha: 1.0)
+    light: NSColor(calibratedRed: 0.68, green: 0.40, blue: 0.00, alpha: 1.0),
+    dark:  NSColor(calibratedRed: 1.00, green: 0.78, blue: 0.34, alpha: 1.0)
 )
 let INK_PRIMARY = adaptiveColor(
-    light: NSColor(calibratedWhite: 0.07, alpha: 0.96),
-    dark:  NSColor(calibratedWhite: 0.98, alpha: 0.96)
+    light: NSColor(calibratedWhite: 0.04, alpha: 0.98),
+    dark:  NSColor(calibratedWhite: 1.00, alpha: 0.98)
 )
 let INK_SECONDARY = adaptiveColor(
-    light: NSColor(calibratedWhite: 0.15, alpha: 0.80),
-    dark:  NSColor(calibratedWhite: 0.92, alpha: 0.76)
+    light: NSColor(calibratedWhite: 0.10, alpha: 0.86),
+    dark:  NSColor(calibratedWhite: 0.95, alpha: 0.82)
 )
 let INK_TERTIARY = adaptiveColor(
-    light: NSColor(calibratedWhite: 0.22, alpha: 0.68),
-    dark:  NSColor(calibratedWhite: 0.86, alpha: 0.60)
+    light: NSColor(calibratedWhite: 0.16, alpha: 0.72),
+    dark:  NSColor(calibratedWhite: 0.90, alpha: 0.68)
 )
 let SURFACE_FILL = adaptiveColor(
-    light: NSColor(calibratedWhite: 1.0, alpha: 0.48),
-    dark:  NSColor(calibratedWhite: 1.0, alpha: 0.08)
+    light: NSColor(calibratedWhite: 1.0, alpha: 0.56),
+    dark:  NSColor(calibratedWhite: 0.04, alpha: 0.36)
 )
 let SURFACE_HOVER = adaptiveColor(
-    light: NSColor(calibratedWhite: 1.0, alpha: 0.66),
-    dark:  NSColor(calibratedWhite: 1.0, alpha: 0.14)
+    light: NSColor(calibratedWhite: 1.0, alpha: 0.72),
+    dark:  NSColor(calibratedWhite: 0.08, alpha: 0.48)
 )
 let SURFACE_PRESSED = adaptiveColor(
-    light: NSColor(calibratedWhite: 1.0, alpha: 0.78),
-    dark:  NSColor(calibratedWhite: 1.0, alpha: 0.20)
+    light: NSColor(calibratedWhite: 1.0, alpha: 0.84),
+    dark:  NSColor(calibratedWhite: 0.12, alpha: 0.58)
 )
 let SURFACE_STROKE = adaptiveColor(
-    light: NSColor(calibratedWhite: 0.0, alpha: 0.12),
-    dark:  NSColor(calibratedWhite: 1.0, alpha: 0.15)
+    light: NSColor(calibratedWhite: 1.0, alpha: 0.82),
+    dark:  NSColor(calibratedWhite: 1.0, alpha: 0.24)
+)
+let SURFACE_OUTER_HAIRLINE = adaptiveColor(
+    light: NSColor(calibratedWhite: 0.0, alpha: 0.11),
+    dark:  NSColor(calibratedWhite: 1.0, alpha: 0.18)
 )
 let SURFACE_SPECULAR = adaptiveColor(
-    light: NSColor(calibratedWhite: 1.0, alpha: 0.65),
-    dark:  NSColor(calibratedWhite: 1.0, alpha: 0.22)
+    light: NSColor(calibratedWhite: 1.0, alpha: 0.88),
+    dark:  NSColor(calibratedWhite: 1.0, alpha: 0.30)
 )
 
-/// Creates a genuine macOS 26 Tahoe Liquid Glass backdrop (`NSGlassEffectView`)
+/// Adaptive glass card surface with crisp specular highlight for ultra-clear Liquid Glass.
+class GlassCardView: NSView {
+    var cornerRadius: CGFloat = 10
+    override func draw(_ dirtyRect: NSRect) {
+        let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let path = NSBezierPath(roundedRect: rect, xRadius: cornerRadius, yRadius: cornerRadius)
+        SURFACE_FILL.setFill()
+        path.fill()
+        SURFACE_OUTER_HAIRLINE.setStroke()
+        path.lineWidth = 1.0
+        path.stroke()
+
+        let inner = NSBezierPath(roundedRect: bounds.insetBy(dx: 1.25, dy: 1.25), xRadius: max(1, cornerRadius - 1), yRadius: max(1, cornerRadius - 1))
+        SURFACE_SPECULAR.withAlphaComponent(0.38).setStroke()
+        inner.lineWidth = 0.75
+        inner.stroke()
+    }
+}
+
+/// Creates a genuine macOS 26 Tahoe ultra-clear Liquid Glass backdrop (`NSGlassEffectView.Style.clear`)
+/// matching the latest iOS 26 / macOS 26 high-transparency optical glass aesthetic,
 /// with graceful fallback to `NSVisualEffectView` on macOS 14–15.
 func makeLiquidGlassBackdrop(frame: NSRect, cornerRadius: CGFloat = 18) -> (root: NSView, content: NSView) {
     let content = NSView(frame: NSRect(origin: .zero, size: frame.size))
     content.autoresizingMask = [.width, .height]
     if #available(macOS 26.0, *) {
         let glass = NSGlassEffectView(frame: frame)
-        glass.style = .regular
+        glass.style = .clear
         glass.cornerRadius = cornerRadius
         glass.autoresizingMask = [.width, .height]
         glass.contentView = content
         return (glass, content)
     } else {
         let vib = NSVisualEffectView(frame: frame)
-        vib.material = .popover
+        vib.material = .hudWindow
         vib.blendingMode = .behindWindow
         vib.state = .active
         vib.autoresizingMask = [.width, .height]
@@ -235,6 +259,8 @@ struct CapturedVideo {
     let fileSize: Int64
     let width: Int
     let height: Int
+    let isAlbum: Bool
+    let imageCount: Int
     let capturedAt: Date
     let rawFeedJSON: Data
     var state: VideoDownloadState = .idle
@@ -243,6 +269,10 @@ struct CapturedVideo {
     var metaSummary: String {
         var parts: [String] = []
         if !author.isEmpty { parts.append(author) }
+        if isAlbum {
+            parts.append(imageCount > 1 ? "Photo Post · \(imageCount) images" : "Photo Post")
+            return parts.joined(separator: " · ")
+        }
         let dur = formatDuration(durationSec)
         if !dur.isEmpty { parts.append(dur) }
         let sz = formatBytes(fileSize)
@@ -311,6 +341,8 @@ struct CapturedVideo {
         let fsize = int64Val(firstMedia["fileSize"])
         let w = intVal(firstMedia["width"])
         let h = intVal(firstMedia["height"])
+        let mediaType = intVal(descDict["mediaType"])
+        let isAlbum = (mediaType == 2)
 
         let normalizedData = (try? JSONSerialization.data(withJSONObject: feed)) ?? data
 
@@ -322,6 +354,8 @@ struct CapturedVideo {
             fileSize: fsize,
             width: w,
             height: h,
+            isAlbum: isAlbum,
+            imageCount: max(1, mediaArr.count),
             capturedAt: Date(),
             rawFeedJSON: normalizedData
         )
@@ -820,10 +854,15 @@ class GlassTileButton: NSControl {
         bg.setFill()
         path.fill()
 
-        let strokeColor = isOn ? accentColor.withAlphaComponent(0.55) : SURFACE_STROKE
+        let strokeColor = isOn ? accentColor.withAlphaComponent(0.60) : SURFACE_OUTER_HAIRLINE
         strokeColor.setStroke()
         path.lineWidth = 1.0
         path.stroke()
+
+        let inner = NSBezierPath(roundedRect: bounds.insetBy(dx: 1.25, dy: 1.25), xRadius: 12, yRadius: 12)
+        SURFACE_SPECULAR.withAlphaComponent(isOn ? 0.42 : 0.36).setStroke()
+        inner.lineWidth = 0.75
+        inner.stroke()
     }
 }
 
@@ -896,9 +935,13 @@ class IconPillToggle: NSControl {
             (isPressed ? SURFACE_PRESSED : (isHovered ? SURFACE_HOVER : SURFACE_FILL)).setFill()
         }
         path.fill()
-        (isOn ? accentColor.withAlphaComponent(0.48) : SURFACE_STROKE).setStroke()
+        (isOn ? accentColor.withAlphaComponent(0.55) : SURFACE_OUTER_HAIRLINE).setStroke()
         path.lineWidth = 1.0
         path.stroke()
+        let inner = NSBezierPath(roundedRect: bounds.insetBy(dx: 1.25, dy: 1.25), xRadius: 8, yRadius: 8)
+        SURFACE_SPECULAR.withAlphaComponent(0.32).setStroke()
+        inner.lineWidth = 0.75
+        inner.stroke()
     }
 }
 
@@ -1038,9 +1081,13 @@ class PowerPillButton: NSControl {
         }
         path.fill()
         if !isOn {
-            SURFACE_STROKE.setStroke()
+            SURFACE_OUTER_HAIRLINE.setStroke()
             path.lineWidth = 1.0
             path.stroke()
+            let inner = NSBezierPath(roundedRect: bounds.insetBy(dx: 1.25, dy: 1.25), xRadius: (bounds.height - 2.5) / 2, yRadius: (bounds.height - 2.5) / 2)
+            SURFACE_SPECULAR.withAlphaComponent(0.36).setStroke()
+            inner.lineWidth = 0.75
+            inner.stroke()
         }
     }
 }
@@ -1107,16 +1154,20 @@ class CompactPillButton: NSControl {
     override func draw(_ dirtyRect: NSRect) {
         let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 7, yRadius: 7)
         if let accent = accentColor {
-            accent.withAlphaComponent(isPressed ? 0.30 : (isHovered ? 0.24 : 0.16)).setFill()
+            accent.withAlphaComponent(isPressed ? 0.34 : (isHovered ? 0.26 : 0.19)).setFill()
             path.fill()
-            accent.withAlphaComponent(0.50).setStroke()
+            accent.withAlphaComponent(0.58).setStroke()
         } else {
             (isPressed ? SURFACE_PRESSED : (isHovered ? SURFACE_HOVER : SURFACE_FILL)).setFill()
             path.fill()
-            SURFACE_STROKE.setStroke()
+            SURFACE_OUTER_HAIRLINE.setStroke()
         }
         path.lineWidth = 1.0
         path.stroke()
+        let inner = NSBezierPath(roundedRect: bounds.insetBy(dx: 1.2, dy: 1.2), xRadius: 6, yRadius: 6)
+        SURFACE_SPECULAR.withAlphaComponent(0.30).setStroke()
+        inner.lineWidth = 0.7
+        inner.stroke()
     }
 }
 
@@ -1178,9 +1229,13 @@ class FolderRowView: NSView {
         let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 11, yRadius: 11)
         SURFACE_FILL.setFill()
         path.fill()
-        SURFACE_STROKE.setStroke()
+        SURFACE_OUTER_HAIRLINE.setStroke()
         path.lineWidth = 1.0
         path.stroke()
+        let inner = NSBezierPath(roundedRect: bounds.insetBy(dx: 1.25, dy: 1.25), xRadius: 10, yRadius: 10)
+        SURFACE_SPECULAR.withAlphaComponent(0.35).setStroke()
+        inner.lineWidth = 0.75
+        inner.stroke()
     }
 }
 
@@ -1205,7 +1260,7 @@ class CapturedVideoCardView: NSView {
 
         let titleLbl = NSTextField(labelWithString: video.title)
         titleLbl.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
-        titleLbl.textColor = .labelColor
+        titleLbl.textColor = INK_PRIMARY
         titleLbl.lineBreakMode = .byTruncatingTail
         titleLbl.toolTip = video.title
         titleLbl.frame = NSRect(x: 11, y: frame.height - 24, width: frame.width - 22, height: 16)
@@ -1213,7 +1268,7 @@ class CapturedVideoCardView: NSView {
 
         let metaLbl = NSTextField(labelWithString: video.metaSummary)
         metaLbl.font = NSFont.systemFont(ofSize: 10.5, weight: .regular)
-        metaLbl.textColor = .secondaryLabelColor
+        metaLbl.textColor = INK_SECONDARY
         metaLbl.lineBreakMode = .byTruncatingTail
         metaLbl.frame = NSRect(x: 11, y: frame.height - 40, width: frame.width - 22, height: 14)
         addSubview(metaLbl)
@@ -1228,24 +1283,39 @@ class CapturedVideoCardView: NSView {
                 metaLbl.textColor = .systemRed
             }
             let saveBtn = CompactPillButton(
-                frame: NSRect(x: 11, y: btnY, width: 72, height: btnH),
-                symbol: "arrow.down.circle",
-                title: "Save",
-                tooltip: "Download video only to your Downloads folder",
+                frame: NSRect(x: 11, y: btnY, width: video.isAlbum ? 96 : 72, height: btnH),
+                symbol: video.isAlbum ? "photo.on.rectangle" : "arrow.down.circle",
+                title: video.isAlbum ? "Save Photos" : "Save",
+                tooltip: video.isAlbum ? "Download photo album to Images/" : "Download video only to Videos/",
                 accent: ACCENT_TEAL
             )
             saveBtn.onClick = onSave
             addSubview(saveBtn)
 
-            let asrBtn = CompactPillButton(
-                frame: NSRect(x: 89, y: btnY, width: 106, height: btnH),
-                symbol: "waveform",
-                title: "Transcribe",
-                tooltip: "Download video & transcribe with local MLX",
-                accent: ACCENT_GOLD
-            )
-            asrBtn.onClick = onTranscribe
-            addSubview(asrBtn)
+            if video.isAlbum {
+                let copyBtn = CompactPillButton(
+                    frame: NSRect(x: 113, y: btnY, width: 92, height: btnH),
+                    symbol: "doc.on.doc",
+                    title: "Copy Text",
+                    tooltip: "Copy post caption to clipboard",
+                    accent: ACCENT_GOLD
+                )
+                copyBtn.onClick = {
+                    copyToClipboard(video.title)
+                    notify(title: "Siphon · Copied", subtitle: "Post caption copied", body: String(video.title.prefix(80)))
+                }
+                addSubview(copyBtn)
+            } else {
+                let asrBtn = CompactPillButton(
+                    frame: NSRect(x: 89, y: btnY, width: 106, height: btnH),
+                    symbol: "waveform",
+                    title: "Transcribe",
+                    tooltip: "Download video & transcribe",
+                    accent: ACCENT_GOLD
+                )
+                asrBtn.onClick = onTranscribe
+                addSubview(asrBtn)
+            }
 
         case .starting:
             let lbl = NSTextField(labelWithString: "Starting download…")
@@ -1311,9 +1381,13 @@ class CapturedVideoCardView: NSView {
         let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 11, yRadius: 11)
         SURFACE_FILL.setFill()
         path.fill()
-        SURFACE_STROKE.setStroke()
+        SURFACE_OUTER_HAIRLINE.setStroke()
         path.lineWidth = 1.0
         path.stroke()
+        let inner = NSBezierPath(roundedRect: bounds.insetBy(dx: 1.25, dy: 1.25), xRadius: 10, yRadius: 10)
+        SURFACE_SPECULAR.withAlphaComponent(0.35).setStroke()
+        inner.lineWidth = 0.75
+        inner.stroke()
 
         if let frac = progressFraction {
             let barW = (bounds.width - 22) * min(1.0, max(0.04, frac))
@@ -1385,9 +1459,13 @@ class EngineBarControl: NSControl {
         let bgPath = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 9, yRadius: 9)
         SURFACE_FILL.setFill()
         bgPath.fill()
-        SURFACE_STROKE.setStroke()
+        SURFACE_OUTER_HAIRLINE.setStroke()
         bgPath.lineWidth = 1.0
         bgPath.stroke()
+        let inner = NSBezierPath(roundedRect: bounds.insetBy(dx: 1.25, dy: 1.25), xRadius: 8, yRadius: 8)
+        SURFACE_SPECULAR.withAlphaComponent(0.32).setStroke()
+        inner.lineWidth = 0.75
+        inner.stroke()
 
         let segW = bounds.width / 3.0
         for i in 0..<3 {
@@ -1490,19 +1568,20 @@ class APIConfigPanel: NSObject, NSWindowDelegate {
 
         let titleLbl = NSTextField(labelWithString: "External Cloud ASR API")
         titleLbl.font = NSFont.systemFont(ofSize: 15, weight: .bold)
+        titleLbl.textColor = INK_PRIMARY
         titleLbl.frame = NSRect(x: 20, y: h - 50, width: w - 40, height: 20)
         vib.addSubview(titleLbl)
 
         let subLbl = NSTextField(labelWithString: "Gemini, Groq (free), OpenAI, Qwen3-ASR, SiliconFlow, or any custom endpoint.")
         subLbl.font = NSFont.systemFont(ofSize: 11, weight: .regular)
-        subLbl.textColor = .secondaryLabelColor
+        subLbl.textColor = INK_SECONDARY
         subLbl.frame = NSRect(x: 20, y: h - 68, width: w - 40, height: 15)
         vib.addSubview(subLbl)
 
         func addRowLabel(_ text: String, y: CGFloat) {
             let l = NSTextField(labelWithString: text)
-            l.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
-            l.textColor = .secondaryLabelColor
+            l.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+            l.textColor = INK_SECONDARY
             l.frame = NSRect(x: 20, y: y + 3, width: 88, height: 16)
             vib.addSubview(l)
         }
@@ -1794,6 +1873,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         loadSettings()
         try? fm.createDirectory(at: videosDirURL(), withIntermediateDirectories: true)
+        try? fm.createDirectory(at: imagesDirURL(), withIntermediateDirectories: true)
         try? fm.createDirectory(at: transcriptsDirURL(), withIntermediateDirectories: true)
         saveSettings() // Persist default unified output folder on first launch
         syncWxConfigAndHook()
@@ -1840,7 +1920,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: Settings & wx_channels_download Sync
 
-    /// Unified user output root (default: ~/Downloads/Siphon) containing Videos/ & Transcripts/.
+    /// Unified user output root (default: ~/Downloads/Siphon) containing Videos/, Images/, & Transcripts/.
     func outputRootURL() -> URL {
         let raw = settings.download_dir.isEmpty ? defaultDownloadDirPath() : settings.download_dir
         return URL(fileURLWithPath: (raw as NSString).expandingTildeInPath)
@@ -1848,6 +1928,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func videosDirURL() -> URL {
         outputRootURL().appendingPathComponent("Videos")
+    }
+
+    func imagesDirURL() -> URL {
+        outputRootURL().appendingPathComponent("Images")
     }
 
     func transcriptsDirURL() -> URL {
@@ -1911,6 +1995,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // 2. Sync download.dir (Videos/ inside unified output folder) & inject.globalScript in config.yaml
         let dlPath = videosDirURL().path
         try? fm.createDirectory(atPath: dlPath, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: imagesDirURL(), withIntermediateDirectories: true)
         try? fm.createDirectory(at: transcriptsDirURL(), withIntermediateDirectories: true)
 
         guard var yaml = try? String(contentsOfFile: WX_CONFIG, encoding: .utf8) else { return }
@@ -2092,9 +2177,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu.addItem(NSMenuItem.separator())
         menu.addItem(makeMenuItem("Transcribe File...", #selector(handlePickFile)))
         menu.addItem(makeMenuItem("Copy Latest", #selector(handleCopyLatest)))
-        menu.addItem(makeMenuItem("Output Folder (Videos + Transcripts)", #selector(handleOpenOutputRoot)))
+        menu.addItem(makeMenuItem("Output Folder (Videos · Images · Text)", #selector(handleOpenOutputRoot)))
         menu.addItem(makeMenuItem("Transcripts Folder", #selector(handleOpenTranscripts)))
         menu.addItem(makeMenuItem("Videos Folder", #selector(handleOpenVideos)))
+        menu.addItem(makeMenuItem("Images Folder", #selector(handleOpenImages)))
         menu.addItem(makeMenuItem("Change Output Folder…", #selector(handleChooseDownloadDir)))
         menu.addItem(NSMenuItem.separator())
         menu.addItem(makeMenuItem("Quit Siphon", #selector(handleQuit)))
@@ -2140,12 +2226,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         let nameLbl = NSTextField(labelWithString: "Siphon")
         nameLbl.font = NSFont.systemFont(ofSize: 16, weight: .bold)
+        nameLbl.textColor = INK_PRIMARY
         nameLbl.frame = NSRect(x: 68, y: headerY + 19, width: 170, height: 20)
         vib.addSubview(nameLbl)
 
         statusLbl = NSTextField(labelWithString: "Idle")
-        statusLbl.font = NSFont.systemFont(ofSize: 11.5, weight: .regular)
-        statusLbl.textColor = .secondaryLabelColor
+        statusLbl.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        statusLbl.textColor = INK_SECONDARY
         statusLbl.lineBreakMode = .byTruncatingMiddle
         statusLbl.frame = NSRect(x: 68, y: headerY + 3, width: 186, height: 16)
         vib.addSubview(statusLbl)
@@ -2261,8 +2348,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         vib.addSubview(linkView)
 
         let linkHint = NSTextField(labelWithString: "Douyin · XHS · Bili · YT")
-        linkHint.font = NSFont.systemFont(ofSize: 11, weight: .medium)
-        linkHint.textColor = .secondaryLabelColor
+        linkHint.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        linkHint.textColor = INK_SECONDARY
         linkHint.frame = NSRect(x: 18, y: contentH - 20, width: 152, height: 15)
         linkView.addSubview(linkHint)
 
@@ -2270,7 +2357,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             frame: NSRect(x: w - 166, y: contentH - 23, width: 52, height: 22),
             symbol: "globe",
             title: "EN",
-            tooltip: "Preferred audio track for multi-language videos (Click to cycle: EN / ZH / Orig)",
+            tooltip: "Preferred audio & caption language (Click to cycle: EN / ZH / Orig)",
             accent: ACCENT_GOLD
         )
         linkLangBtn.onClick = { [weak self] in self?.cyclePreferredLang() }
@@ -2297,7 +2384,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         linkView.addSubview(linkClearBtn)
 
         linkTextField = NSTextField(frame: NSRect(x: 18, y: contentH - 92, width: w - 36, height: 62))
-        linkTextField.placeholderString = "Paste any video URL or Chinese share text…"
+        linkTextField.placeholderString = "Paste any video, photo post, or share link…"
         linkTextField.font = NSFont.systemFont(ofSize: 11.5, weight: .regular)
         linkTextField.usesSingleLineMode = false
         linkTextField.cell?.wraps = true
@@ -2312,8 +2399,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let saveLinkBtn = CompactPillButton(
             frame: NSRect(x: 18, y: actionY, width: halfW, height: 28),
             symbol: "arrow.down.circle",
-            title: "Save Video",
-            tooltip: "Download watermark-free video to Videos/",
+            title: "Save Media",
+            tooltip: "Download video (MP4) to Videos/ or photo carousel to Images/",
             accent: ACCENT_TEAL
         )
         saveLinkBtn.onClick = { [weak self] in self?.handleLinkAction(andTranscribe: false) }
@@ -2323,15 +2410,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             frame: NSRect(x: 18 + halfW + 10, y: actionY, width: halfW, height: 28),
             symbol: "waveform",
             title: "Transcribe",
-            tooltip: "Download & transcribe to Transcripts/",
+            tooltip: "Use official YouTube captions if available, or transcribe audio to Transcripts/",
             accent: ACCENT_GOLD
         )
         asrLinkBtn.onClick = { [weak self] in self?.handleLinkAction(andTranscribe: true) }
         linkView.addSubview(asrLinkBtn)
 
-        linkStatusLbl = NSTextField(labelWithString: "Watermark-free · Zero login · Zero ban risk")
-        linkStatusLbl.font = NSFont.systemFont(ofSize: 11, weight: .regular)
-        linkStatusLbl.textColor = .secondaryLabelColor
+        linkStatusLbl = NSTextField(labelWithString: "Video · Photos · Official Captions · Zero login")
+        linkStatusLbl.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        linkStatusLbl.textColor = INK_SECONDARY
         linkStatusLbl.lineBreakMode = .byTruncatingTail
         linkStatusLbl.frame = NSRect(x: 18, y: actionY - 26, width: w - 36, height: 15)
         linkView.addSubview(linkStatusLbl)
@@ -2339,7 +2426,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         linkProgressTrack = NSView(frame: NSRect(x: 18, y: actionY - 34, width: w - 36, height: 4))
         linkProgressTrack.wantsLayer = true
         linkProgressTrack.layer?.cornerRadius = 2
-        linkProgressTrack.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.10).cgColor
+        linkProgressTrack.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.14).cgColor
         linkProgressTrack.isHidden = true
         linkView.addSubview(linkProgressTrack)
 
@@ -2349,14 +2436,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         linkProgressFill.layer?.backgroundColor = ACCENT_TEAL.cgColor
         linkProgressTrack.addSubview(linkProgressFill)
 
-        // Result card for last completed link download
-        linkResultCard = NSView(frame: NSRect(x: 18, y: 4, width: w - 36, height: 54))
-        linkResultCard.wantsLayer = true
-        linkResultCard.layer?.cornerRadius = 10
-        linkResultCard.layer?.backgroundColor = SURFACE_FILL.cgColor
-        linkResultCard.layer?.borderColor = SURFACE_STROKE.cgColor
-        linkResultCard.layer?.borderWidth = 1
-        linkResultCard.isHidden = true
+        // Adaptive Liquid Glass result card for last completed link download
+        let resultCard = GlassCardView(frame: NSRect(x: 18, y: 4, width: w - 36, height: 54))
+        resultCard.cornerRadius = 10
+        resultCard.isHidden = true
+        linkResultCard = resultCard
         linkView.addSubview(linkResultCard)
 
         linkResultTitleLbl = NSTextField(labelWithString: "")
@@ -2389,8 +2473,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         vib.addSubview(feedView)
 
         feedHeaderLbl = NSTextField(labelWithString: "Videos opened in WeChat appear here")
-        feedHeaderLbl.font = NSFont.systemFont(ofSize: 11, weight: .medium)
-        feedHeaderLbl.textColor = .secondaryLabelColor
+        feedHeaderLbl.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        feedHeaderLbl.textColor = INK_SECONDARY
         feedHeaderLbl.frame = NSRect(x: 18, y: contentH - 22, width: w - 92, height: 16)
         feedView.addSubview(feedHeaderLbl)
 
@@ -2414,10 +2498,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         feedScroll.documentView = feedDocView
         feedView.addSubview(feedScroll)
 
-        feedEmptyLbl = NSTextField(wrappingLabelWithString: "Turn Capture ON and open any video in WeChat Channels.\n\nYou can download directly inside WeChat OR right here in Siphon — zero ban risk.")
+        feedEmptyLbl = NSTextField(wrappingLabelWithString: "Turn Capture ON and open any video or photo post in WeChat Channels.\n\nDownload directly inside WeChat OR right here in Siphon — zero ban risk.")
         feedEmptyLbl.alignment = .center
-        feedEmptyLbl.font = NSFont.systemFont(ofSize: 11.5, weight: .regular)
-        feedEmptyLbl.textColor = .secondaryLabelColor
+        feedEmptyLbl.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        feedEmptyLbl.textColor = INK_SECONDARY
         feedEmptyLbl.frame = NSRect(x: 24, y: scrollFrame.height / 2 - 42, width: scrollFrame.width - 48, height: 84)
         feedView.addSubview(feedEmptyLbl)
 
@@ -2675,15 +2759,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func handlePasteIntoLink() {
         if let str = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines), !str.isEmpty {
             linkTextField.stringValue = str
-            linkStatusLbl.stringValue = "Link pasted — choose Save Video or Transcribe"
+            linkStatusLbl.stringValue = "Link pasted — choose Save Media or Transcribe"
             linkStatusLbl.textColor = ACCENT_TEAL
         }
     }
 
     @objc func handleClearLinkField() {
         linkTextField.stringValue = ""
-        linkStatusLbl.stringValue = "Watermark-free · Zero login · Zero ban risk"
-        linkStatusLbl.textColor = .secondaryLabelColor
+        linkStatusLbl.stringValue = "Video · Photos · Official Captions · Zero login"
+        linkStatusLbl.textColor = INK_SECONDARY
         linkProgressTrack.isHidden = true
     }
 
@@ -2749,7 +2833,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         let videosDir = videosDirURL()
+        let imagesDir = imagesDirURL()
+        let transcriptsDir = transcriptsDirURL()
         try? FileManager.default.createDirectory(at: videosDir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: imagesDir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: transcriptsDir, withIntermediateDirectories: true)
         setLinkProgress(6, status: "Resolving link…", color: ACCENT_TEAL)
         stateLock.lock()
         activeTransferLabel = "Resolving…"
@@ -2780,6 +2868,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 scriptURL.path,
                 rawText,
                 "--out", videosDir.path,
+                "--images-dir", imagesDir.path,
+                "--transcripts-dir", transcriptsDir.path,
                 "--mode", andTranscribe ? "audio" : "video",
                 "--lang", prefLang
             ]
@@ -2811,10 +2901,24 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     let s = line.trimmingCharacters(in: .whitespacesAndNewlines)
                     if s.hasPrefix("STATUS:") {
                         let msg = String(s.dropFirst("STATUS:".count))
-                        self?.setLinkProgress(12, status: msg, color: ACCENT_TEAL)
+                        let isMerging = msg.localizedCaseInsensitiveContains("merging")
+                        let isCaptions = msg.localizedCaseInsensitiveContains("caption")
+                        let barPct = isMerging ? 96 : (isCaptions ? 45 : 14)
+                        self?.setLinkProgress(barPct, status: msg, color: isCaptions ? ACCENT_GOLD : ACCENT_TEAL)
                         self?.stateLock.lock()
-                        self?.activeTransferLabel = msg.hasPrefix("Downloading") ? "Downloading" : "Fetching…"
-                        self?.activeTransferProgress = 0.14
+                        if isMerging {
+                            self?.activeTransferLabel = "Merging…"
+                            self?.activeTransferProgress = 0.96
+                        } else if isCaptions {
+                            self?.activeTransferLabel = "Captions…"
+                            self?.activeTransferProgress = 0.55
+                        } else if msg.hasPrefix("Downloading") {
+                            self?.activeTransferLabel = "Downloading"
+                            if (self?.activeTransferProgress ?? 0) < 0.14 { self?.activeTransferProgress = 0.14 }
+                        } else {
+                            self?.activeTransferLabel = "Fetching…"
+                            if (self?.activeTransferProgress ?? 0) < 0.14 { self?.activeTransferProgress = 0.14 }
+                        }
                         self?.stateLock.unlock()
                     } else if s.hasPrefix("PROGRESS:") {
                         if let pct = Int(s.dropFirst("PROGRESS:".count)) {
@@ -2865,6 +2969,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
 
             let filePath = (parsed?["file_path"] as? String) ?? ""
+            let transcriptPath = (parsed?["transcript_path"] as? String) ?? ""
+            let mediaType = (parsed?["media_type"] as? String) ?? "video"
+            let usedOfficialSubs = (parsed?["used_official_subs"] as? Bool) == true
+            let subLang = (parsed?["sub_lang"] as? String) ?? ""
+            let imageCount = (parsed?["image_count"] as? NSNumber)?.intValue ?? 0
             let title = (parsed?["title"] as? String) ?? URL(fileURLWithPath: filePath).deletingPathExtension().lastPathComponent
             let author = (parsed?["author"] as? String) ?? ""
             let platform = ((parsed?["platform"] as? String) ?? "web").capitalized
@@ -2876,8 +2985,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
             var metaParts = [platform]
             if !author.isEmpty { metaParts.append(author) }
-            let durStr = formatDuration(durSec)
-            if !durStr.isEmpty { metaParts.append(durStr) }
+            if usedOfficialSubs {
+                metaParts.append("Official \(subLang.uppercased()) Captions")
+            } else if mediaType == "images" {
+                metaParts.append(imageCount > 1 ? "\(imageCount) photos" : "1 photo")
+            } else {
+                let durStr = formatDuration(durSec)
+                if !durStr.isEmpty { metaParts.append(durStr) }
+            }
             let metaLine = metaParts.joined(separator: " · ")
 
             DispatchQueue.main.async { [weak self] in
@@ -2888,6 +3003,59 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self.linkResultCard.isHidden = false
             }
 
+            // Case 1: YouTube / web official manual captions fast-path (no audio download or ASR needed!)
+            if usedOfficialSubs && !transcriptPath.isEmpty {
+                let txt = (try? String(contentsOfFile: transcriptPath, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if self.settings.auto_copy && !txt.isEmpty {
+                    copyToClipboard(txt)
+                }
+                self.setStatus("Done · Official \(subLang.uppercased()) (\(txt.count) chars)")
+                self.stateLock.lock()
+                self.activeTransferProgress = 1.0
+                self.stateLock.unlock()
+                Thread.sleep(forTimeInterval: 0.30)
+                self.setLinkProgress(
+                    nil,
+                    status: self.settings.auto_copy ? "Done · Official \(subLang.uppercased()) captions copied" : "Done · Official captions saved",
+                    color: ACCENT_TEAL
+                )
+                notify(
+                    title: "Siphon · Official Captions Ready",
+                    subtitle: String(title.prefix(45)),
+                    body: "\(txt.count) chars (\(subLang.uppercased())) · Skipped ASR"
+                )
+                return
+            }
+
+            // Case 2: Image / Photo Carousel post (RedNote, Douyin, direct image)
+            if mediaType == "images" {
+                var captionCopied = false
+                if andTranscribe && !transcriptPath.isEmpty,
+                   let cap = try? String(contentsOfFile: transcriptPath, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+                   !cap.isEmpty {
+                    if self.settings.auto_copy {
+                        copyToClipboard(cap)
+                        captionCopied = true
+                    }
+                }
+                self.stateLock.lock()
+                self.activeTransferProgress = 1.0
+                self.stateLock.unlock()
+                Thread.sleep(forTimeInterval: 0.30)
+                let photoWord = imageCount == 1 ? "1 photo" : "\(imageCount) photos"
+                let doneMsg = captionCopied
+                    ? "Saved \(photoWord) + post text copied"
+                    : "Saved \(photoWord) to \(abbreviatePath(imagesDir.path))"
+                self.setLinkProgress(nil, status: doneMsg, color: ACCENT_TEAL)
+                notify(
+                    title: "Siphon · \(platform) Photos Saved",
+                    subtitle: String(title.prefix(45)),
+                    body: doneMsg
+                )
+                return
+            }
+
+            // Case 3: Video/Audio -> Local MLX or Cloud ASR transcription
             if andTranscribe && !filePath.isEmpty {
                 handedOffToASR = true
                 self.setLinkProgress(100, status: "Transcribing \(title.prefix(24))…", color: ACCENT_GOLD)
@@ -2901,6 +3069,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     self?.setLinkProgress(nil, status: "Done · Transcript saved & copied", color: ACCENT_TEAL)
                 }
             } else {
+                // Case 4: Video saved cleanly to Videos/
                 self.stateLock.lock()
                 self.activeTransferProgress = 1.0
                 self.stateLock.unlock()
@@ -3004,7 +3173,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
 
-        let dlDir = videosDirURL().path
+        let dlDir = video.isAlbum ? imagesDirURL().path : videosDirURL().path
         try? FileManager.default.createDirectory(atPath: dlDir, withIntermediateDirectories: true)
 
         updateVideoState(id: videoId, state: .starting)
@@ -3278,6 +3447,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if panel.runModal() == .OK, let url = panel.url {
             settings.download_dir = url.path
             try? FileManager.default.createDirectory(at: videosDirURL(), withIntermediateDirectories: true)
+            try? FileManager.default.createDirectory(at: imagesDirURL(), withIntermediateDirectories: true)
             try? FileManager.default.createDirectory(at: transcriptsDirURL(), withIntermediateDirectories: true)
             saveSettings()
             syncWxConfigAndHook()
@@ -3286,7 +3456,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             notify(
                 title: "Siphon · Output Folder Updated",
                 subtitle: abbreviatePath(url.path),
-                body: isWxRunning() ? "Videos/ & Transcripts/ synced · Restarting Capture…" : "Videos/ & Transcripts/ will save here."
+                body: isWxRunning() ? "Videos/ · Images/ · Transcripts/ synced · Restarting Capture…" : "Videos/, Images/, & Transcripts/ will save here."
             )
             if isWxRunning() {
                 wxQueue.async { [weak self] in
@@ -3300,12 +3470,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func handleOpenOutputRoot() {
         let url = outputRootURL()
         try? FileManager.default.createDirectory(at: videosDirURL(), withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: imagesDirURL(), withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: transcriptsDirURL(), withIntermediateDirectories: true)
         NSWorkspace.shared.open(url)
     }
 
     @objc func handleOpenVideos() {
         let url = videosDirURL()
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(url)
+    }
+
+    @objc func handleOpenImages() {
+        let url = imagesDirURL()
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         NSWorkspace.shared.open(url)
     }

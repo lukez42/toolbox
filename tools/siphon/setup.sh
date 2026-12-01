@@ -1,7 +1,7 @@
 #!/bin/zsh
 # One-command macOS (Apple Silicon) installer for Siphon.
 # Bootstraps internal engine in ~/Siphon (.venv + mlx-qwen3-asr + playwright, wx_channels_download,
-# private per-machine Root CA), creates unified output folder ~/Downloads/Siphon/{Videos,Transcripts},
+# private per-machine Root CA), creates unified output folder ~/Downloads/Siphon/{Videos,Images,Transcripts},
 # and builds /Applications/Siphon.app.
 set -euo pipefail
 
@@ -9,13 +9,14 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SIPHON_HOME="${SIPHON_HOME:-$HOME/Siphon}"
 OUTPUT_DIR="${SIPHON_OUTPUT_DIR:-${SIPHON_DOWNLOAD_DIR:-$HOME/Downloads/Siphon}}"
 VIDEOS_DIR="$OUTPUT_DIR/Videos"
+IMAGES_DIR="$OUTPUT_DIR/Images"
 TRANSCRIPTS_DIR="$OUTPUT_DIR/Transcripts"
 WX_DIR="$SIPHON_HOME/tools/wx_channels_download"
 CERT_DIR="$WX_DIR/certs"
 
 echo "==> Setting up Siphon engine in $SIPHON_HOME"
-echo "==> Unified output folder: $OUTPUT_DIR (Videos/ + Transcripts/)"
-mkdir -p "$SIPHON_HOME"/{inbox,logs} "$CERT_DIR" "$VIDEOS_DIR" "$TRANSCRIPTS_DIR"
+echo "==> Unified output folder: $OUTPUT_DIR (Videos/ + Images/ + Transcripts/)"
+mkdir -p "$SIPHON_HOME"/{inbox,logs} "$CERT_DIR" "$VIDEOS_DIR" "$IMAGES_DIR" "$TRANSCRIPTS_DIR"
 
 # 1. Check prerequisites
 for bin in ffmpeg ffprobe uv swiftc openssl curl; do
