@@ -66,12 +66,8 @@
   }
 
   // --- Native Bottom Action Bar Download Button (next to Like / Share / Heart / Comment) ---
-  // Hide the floating right-edge `.wx-sider` fallback button immediately via CSS so it
-  // NEVER flashes while the video page is loading. Only reveal it as a safety net if no
-  // bottom action bar is found after 6 seconds.
-  var bottomBtnMounted = false;
-  var fallbackRevealTimer = null;
-
+  // Unconditionally suppress the legacy floating `.wx-sider` and `.wx-footer` fallback buttons
+  // via synchronous CSS before paint so they NEVER flash during page load or SPA navigation.
   function installSiderHideStyle() {
     if (document.getElementById("siphon-sider-guard")) return;
     var root = document.head || document.documentElement;
@@ -79,20 +75,10 @@
     var style = document.createElement("style");
     style.id = "siphon-sider-guard";
     style.textContent =
-      "html:not(.siphon-allow-sider-fallback) .wx-sider { display: none !important; visibility: hidden !important; opacity: 0 !important; pointer-events: none !important; }";
+      ".wx-sider, .wx-footer { display: none !important; visibility: hidden !important; opacity: 0 !important; pointer-events: none !important; width: 0 !important; height: 0 !important; overflow: hidden !important; }";
     root.appendChild(style);
   }
   installSiderHideStyle();
-
-  function scheduleSiderFallbackSafetyNet() {
-    if (fallbackRevealTimer || bottomBtnMounted) return;
-    fallbackRevealTimer = setTimeout(function () {
-      fallbackRevealTimer = null;
-      if (!bottomBtnMounted && !document.querySelector(".siphon-bottom-download-btn, .wx-home-download-btn, .wx-feed-download-btn")) {
-        document.documentElement.classList.add("siphon-allow-sider-fallback");
-      }
-    }, 6000);
-  }
 
   function wireDownloadButton($btn) {
     $btn.classList.add("siphon-bottom-download-btn");
@@ -115,15 +101,9 @@
   }
 
   function hideFallbackSider() {
-    bottomBtnMounted = true;
-    if (fallbackRevealTimer) {
-      clearTimeout(fallbackRevealTimer);
-      fallbackRevealTimer = null;
-    }
-    document.documentElement.classList.remove("siphon-allow-sider-fallback");
-    var siders = document.querySelectorAll(".wx-sider");
-    for (var i = 0; i < siders.length; i++) {
-      siders[i].style.display = "none";
+    var fallbacks = document.querySelectorAll(".wx-sider, .wx-footer");
+    for (var i = 0; i < fallbacks.length; i++) {
+      fallbacks[i].remove();
     }
   }
 
@@ -260,16 +240,17 @@
 
   function startButtonObserver() {
     installSiderHideStyle();
+    hideFallbackSider();
     ensureBottomDownloadButton();
-    scheduleSiderFallbackSafetyNet();
     if (!document.body) return;
     var debounce = null;
     var obs = new MutationObserver(function () {
+      hideFallbackSider();
       if (debounce) return;
       debounce = setTimeout(function () {
         debounce = null;
         ensureBottomDownloadButton();
-      }, 120);
+      }, 100);
     });
     obs.observe(document.body, { childList: true, subtree: true });
     setInterval(ensureBottomDownloadButton, 1200);

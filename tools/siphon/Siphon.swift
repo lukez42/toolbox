@@ -1656,10 +1656,25 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             try? fm.removeItem(atPath: liteAppMarker)
         }
 
-        // 1. Install/update passive feed hook script (global.js)
+        // 1. Install/update passive feed hook script with a content-hashed filename
+        //    so WeChat Chromium never serves a stale cached global.js after updates.
+        var activeScriptName = "global.js"
         if let bundledHook = Bundle.main.url(forResource: "siphon_feed_hook", withExtension: "js"),
            let hookData = try? Data(contentsOf: bundledHook) {
-            try? hookData.write(to: URL(fileURLWithPath: WX_GLOBAL_JS))
+            var fnv: UInt32 = 2166136261
+            for b in hookData {
+                fnv ^= UInt32(b)
+                fnv = fnv &* 16777619
+            }
+            activeScriptName = String(format: "siphon_hook_%08x.js", fnv)
+            let destURL = wxDirURL.appendingPathComponent(activeScriptName)
+            try? hookData.write(to: destURL)
+            // Clean up older versioned hook scripts
+            if let entries = try? fm.contentsOfDirectory(at: wxDirURL, includingPropertiesForKeys: nil) {
+                for entry in entries where entry.lastPathComponent.hasPrefix("siphon_hook_") && entry.lastPathComponent != activeScriptName {
+                    try? fm.removeItem(at: entry)
+                }
+            }
         }
 
         // 2. Sync download.dir & inject.globalScript in config.yaml
@@ -1669,21 +1684,27 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard var yaml = try? String(contentsOfFile: WX_CONFIG, encoding: .utf8) else { return }
         let escapedDir = dlPath.replacingOccurrences(of: "\"", with: "\\\"")
 
-        // Update download.dir line inside download: block
+        // Update download.dir and inject.globalScript lines cleanly
         var lines = yaml.components(separatedBy: "\n")
-        var inDownloadBlock = false
+        var currentSection = ""
         var updatedDir = false
         var hasDefaultAction = false
+        var updatedGlobalScript = false
         for i in 0..<lines.count {
             let trimmed = lines[i].trimmingCharacters(in: .whitespaces)
             if !lines[i].hasPrefix(" ") && !lines[i].hasPrefix("\t") && !trimmed.isEmpty && !trimmed.hasPrefix("#") {
-                inDownloadBlock = (trimmed == "download:")
-            } else if inDownloadBlock {
+                currentSection = trimmed
+            } else if currentSection == "download:" {
                 if trimmed.hasPrefix("dir:") {
                     lines[i] = "  dir: \"\(escapedDir)\""
                     updatedDir = true
                 } else if trimmed.hasPrefix("defaultActionWhenExisting:") {
                     hasDefaultAction = true
+                }
+            } else if currentSection == "inject:" {
+                if trimmed.hasPrefix("globalScript:") {
+                    lines[i] = "  globalScript: \"\(activeScriptName)\""
+                    updatedGlobalScript = true
                 }
             }
         }
@@ -1694,9 +1715,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         yaml = lines.joined(separator: "\n")
 
-        if !yaml.contains("globalScript:") {
+        if !updatedGlobalScript {
             if !yaml.hasSuffix("\n") { yaml += "\n" }
-            yaml += "\ninject:\n  globalScript: \"global.js\"\n"
+            yaml += "\ninject:\n  globalScript: \"\(activeScriptName)\"\n"
         }
 
         try? yaml.write(toFile: WX_CONFIG, atomically: true, encoding: .utf8)
