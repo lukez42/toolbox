@@ -35,8 +35,76 @@ let FEED_HOOK_PORT: UInt16 = 2024
 let ENV_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 let MEDIA_EXTS: Set<String> = ["mp4", "m4a", "mov", "mkv", "webm", "mp3", "wav", "aac", "flv"]
 
-let ACCENT_TEAL = NSColor(calibratedRed: 0.11, green: 0.78, blue: 0.76, alpha: 1.0)
-let ACCENT_GOLD = NSColor(calibratedRed: 0.96, green: 0.74, blue: 0.30, alpha: 1.0)
+func adaptiveColor(light: NSColor, dark: NSColor) -> NSColor {
+    NSColor(name: nil) { appearance in
+        let match = appearance.bestMatch(from: [.darkAqua, .aqua])
+        return match == .darkAqua ? dark : light
+    }
+}
+
+let ACCENT_TEAL = adaptiveColor(
+    light: NSColor(calibratedRed: 0.00, green: 0.48, blue: 0.50, alpha: 1.0),
+    dark:  NSColor(calibratedRed: 0.16, green: 0.85, blue: 0.82, alpha: 1.0)
+)
+let ACCENT_GOLD = adaptiveColor(
+    light: NSColor(calibratedRed: 0.72, green: 0.44, blue: 0.00, alpha: 1.0),
+    dark:  NSColor(calibratedRed: 0.98, green: 0.76, blue: 0.32, alpha: 1.0)
+)
+let INK_PRIMARY = adaptiveColor(
+    light: NSColor(calibratedWhite: 0.07, alpha: 0.96),
+    dark:  NSColor(calibratedWhite: 0.98, alpha: 0.96)
+)
+let INK_SECONDARY = adaptiveColor(
+    light: NSColor(calibratedWhite: 0.15, alpha: 0.80),
+    dark:  NSColor(calibratedWhite: 0.92, alpha: 0.76)
+)
+let INK_TERTIARY = adaptiveColor(
+    light: NSColor(calibratedWhite: 0.22, alpha: 0.68),
+    dark:  NSColor(calibratedWhite: 0.86, alpha: 0.60)
+)
+let SURFACE_FILL = adaptiveColor(
+    light: NSColor(calibratedWhite: 1.0, alpha: 0.48),
+    dark:  NSColor(calibratedWhite: 1.0, alpha: 0.08)
+)
+let SURFACE_HOVER = adaptiveColor(
+    light: NSColor(calibratedWhite: 1.0, alpha: 0.66),
+    dark:  NSColor(calibratedWhite: 1.0, alpha: 0.14)
+)
+let SURFACE_PRESSED = adaptiveColor(
+    light: NSColor(calibratedWhite: 1.0, alpha: 0.78),
+    dark:  NSColor(calibratedWhite: 1.0, alpha: 0.20)
+)
+let SURFACE_STROKE = adaptiveColor(
+    light: NSColor(calibratedWhite: 0.0, alpha: 0.12),
+    dark:  NSColor(calibratedWhite: 1.0, alpha: 0.15)
+)
+let SURFACE_SPECULAR = adaptiveColor(
+    light: NSColor(calibratedWhite: 1.0, alpha: 0.65),
+    dark:  NSColor(calibratedWhite: 1.0, alpha: 0.22)
+)
+
+/// Creates a genuine macOS 26 Tahoe Liquid Glass backdrop (`NSGlassEffectView`)
+/// with graceful fallback to `NSVisualEffectView` on macOS 14–15.
+func makeLiquidGlassBackdrop(frame: NSRect, cornerRadius: CGFloat = 18) -> (root: NSView, content: NSView) {
+    let content = NSView(frame: NSRect(origin: .zero, size: frame.size))
+    content.autoresizingMask = [.width, .height]
+    if #available(macOS 26.0, *) {
+        let glass = NSGlassEffectView(frame: frame)
+        glass.style = .regular
+        glass.cornerRadius = cornerRadius
+        glass.autoresizingMask = [.width, .height]
+        glass.contentView = content
+        return (glass, content)
+    } else {
+        let vib = NSVisualEffectView(frame: frame)
+        vib.material = .popover
+        vib.blendingMode = .behindWindow
+        vib.state = .active
+        vib.autoresizingMask = [.width, .height]
+        vib.addSubview(content)
+        return (vib, content)
+    }
+}
 
 func defaultDownloadDirPath() -> String {
     if let envDir = ProcessInfo.processInfo.environment["SIPHON_DOWNLOAD_DIR"], !envDir.isEmpty {
@@ -731,12 +799,12 @@ class GlassTileButton: NSControl {
     private func updateColors() {
         if isOn {
             iconView.contentTintColor = accentColor
-            titleLabel.textColor = .labelColor
-            subLabel.textColor = accentColor.withAlphaComponent(0.92)
+            titleLabel.textColor = INK_PRIMARY
+            subLabel.textColor = accentColor
         } else {
-            iconView.contentTintColor = .secondaryLabelColor
-            titleLabel.textColor = .labelColor.withAlphaComponent(0.85)
-            subLabel.textColor = .tertiaryLabelColor
+            iconView.contentTintColor = INK_SECONDARY
+            titleLabel.textColor = INK_PRIMARY
+            subLabel.textColor = INK_SECONDARY
         }
     }
 
@@ -744,18 +812,15 @@ class GlassTileButton: NSControl {
         let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 13, yRadius: 13)
         let bg: NSColor
         if isOn {
-            let alpha: CGFloat = isPressed ? 0.28 : (isHovered ? 0.24 : 0.18)
+            let alpha: CGFloat = isPressed ? 0.30 : (isHovered ? 0.24 : 0.18)
             bg = accentColor.withAlphaComponent(alpha)
         } else {
-            let alpha: CGFloat = isPressed ? 0.14 : (isHovered ? 0.10 : 0.06)
-            bg = NSColor.labelColor.withAlphaComponent(alpha)
+            bg = isPressed ? SURFACE_PRESSED : (isHovered ? SURFACE_HOVER : SURFACE_FILL)
         }
         bg.setFill()
         path.fill()
 
-        let strokeColor = isOn
-            ? accentColor.withAlphaComponent(0.45)
-            : NSColor.labelColor.withAlphaComponent(isHovered ? 0.16 : 0.09)
+        let strokeColor = isOn ? accentColor.withAlphaComponent(0.55) : SURFACE_STROKE
         strokeColor.setStroke()
         path.lineWidth = 1.0
         path.stroke()
@@ -819,19 +884,19 @@ class IconPillToggle: NSControl {
     }
 
     private func updateTint() {
-        iconView.contentTintColor = isOn ? accentColor : .secondaryLabelColor
-        label.textColor = isOn ? .labelColor : .secondaryLabelColor
+        iconView.contentTintColor = isOn ? accentColor : INK_SECONDARY
+        label.textColor = isOn ? INK_PRIMARY : INK_SECONDARY
     }
 
     override func draw(_ dirtyRect: NSRect) {
         let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 9, yRadius: 9)
         if isOn {
-            accentColor.withAlphaComponent(isPressed ? 0.26 : (isHovered ? 0.21 : 0.15)).setFill()
+            accentColor.withAlphaComponent(isPressed ? 0.28 : (isHovered ? 0.22 : 0.16)).setFill()
         } else {
-            NSColor.labelColor.withAlphaComponent(isPressed ? 0.12 : (isHovered ? 0.09 : 0.05)).setFill()
+            (isPressed ? SURFACE_PRESSED : (isHovered ? SURFACE_HOVER : SURFACE_FILL)).setFill()
         }
         path.fill()
-        (isOn ? accentColor.withAlphaComponent(0.35) : NSColor.labelColor.withAlphaComponent(0.08)).setStroke()
+        (isOn ? accentColor.withAlphaComponent(0.48) : SURFACE_STROKE).setStroke()
         path.lineWidth = 1.0
         path.stroke()
     }
@@ -857,13 +922,13 @@ class DockActionButton: NSControl {
         iconView.frame = NSRect(x: (frame.width - 18) / 2, y: 18, width: 18, height: 18)
         iconView.image = sfImage(symbol, pointSize: 14, weight: .medium)
         iconView.imageScaling = .scaleProportionallyDown
-        iconView.contentTintColor = .secondaryLabelColor
+        iconView.contentTintColor = INK_SECONDARY
         addSubview(iconView)
 
         label.stringValue = title
         label.alignment = .center
-        label.font = NSFont.systemFont(ofSize: 9.5, weight: .medium)
-        label.textColor = .secondaryLabelColor
+        label.font = NSFont.systemFont(ofSize: 9.5, weight: .semibold)
+        label.textColor = INK_SECONDARY
         label.frame = NSRect(x: 0, y: 4, width: frame.width, height: 12)
         addSubview(label)
     }
@@ -879,7 +944,7 @@ class DockActionButton: NSControl {
 
     override func mouseEntered(with event: NSEvent) {
         isHovered = true
-        let tint: NSColor = destructive ? .systemRed : .labelColor
+        let tint: NSColor = destructive ? .systemRed : INK_PRIMARY
         iconView.contentTintColor = tint
         label.textColor = tint
         needsDisplay = true
@@ -888,8 +953,8 @@ class DockActionButton: NSControl {
     override func mouseExited(with event: NSEvent) {
         isHovered = false
         isPressed = false
-        iconView.contentTintColor = .secondaryLabelColor
-        label.textColor = .secondaryLabelColor
+        iconView.contentTintColor = INK_SECONDARY
+        label.textColor = INK_SECONDARY
         needsDisplay = true
     }
 
@@ -942,8 +1007,9 @@ class PowerPillButton: NSControl {
 
     private func updateVisuals() {
         label.stringValue = isOn ? "ON" : "OFF"
-        iconView.contentTintColor = isOn ? NSColor(calibratedRed: 0.04, green: 0.12, blue: 0.16, alpha: 1.0) : .secondaryLabelColor
-        label.textColor = isOn ? NSColor(calibratedRed: 0.04, green: 0.12, blue: 0.16, alpha: 1.0) : .secondaryLabelColor
+        let onInk = adaptiveColor(light: .white, dark: NSColor(calibratedRed: 0.03, green: 0.11, blue: 0.15, alpha: 1.0))
+        iconView.contentTintColor = isOn ? onInk : INK_PRIMARY
+        label.textColor = isOn ? onInk : INK_PRIMARY
     }
 
     override func updateTrackingAreas() {
@@ -966,13 +1032,13 @@ class PowerPillButton: NSControl {
     override func draw(_ dirtyRect: NSRect) {
         let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: bounds.height / 2, yRadius: bounds.height / 2)
         if isOn {
-            ACCENT_TEAL.withAlphaComponent(isPressed ? 0.80 : (isHovered ? 0.92 : 1.0)).setFill()
+            ACCENT_TEAL.withAlphaComponent(isPressed ? 0.82 : (isHovered ? 0.92 : 1.0)).setFill()
         } else {
-            NSColor.labelColor.withAlphaComponent(isPressed ? 0.16 : (isHovered ? 0.11 : 0.07)).setFill()
+            (isPressed ? SURFACE_PRESSED : (isHovered ? SURFACE_HOVER : SURFACE_FILL)).setFill()
         }
         path.fill()
         if !isOn {
-            NSColor.labelColor.withAlphaComponent(0.10).setStroke()
+            SURFACE_STROKE.setStroke()
             path.lineWidth = 1.0
             path.stroke()
         }
@@ -1009,7 +1075,7 @@ class CompactPillButton: NSControl {
         label.stringValue = title
         label.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
         label.alignment = symbol == nil ? .center : .left
-        label.textColor = accent != nil ? .labelColor : .secondaryLabelColor
+        label.textColor = INK_PRIMARY
         label.frame = NSRect(x: symbol == nil ? 4 : textX, y: (frame.height - 14) / 2, width: frame.width - (symbol == nil ? 8 : textX + 4), height: 14)
         addSubview(label)
     }
@@ -1043,11 +1109,11 @@ class CompactPillButton: NSControl {
         if let accent = accentColor {
             accent.withAlphaComponent(isPressed ? 0.30 : (isHovered ? 0.24 : 0.16)).setFill()
             path.fill()
-            accent.withAlphaComponent(0.38).setStroke()
+            accent.withAlphaComponent(0.50).setStroke()
         } else {
-            NSColor.labelColor.withAlphaComponent(isPressed ? 0.16 : (isHovered ? 0.12 : 0.07)).setFill()
+            (isPressed ? SURFACE_PRESSED : (isHovered ? SURFACE_HOVER : SURFACE_FILL)).setFill()
             path.fill()
-            NSColor.labelColor.withAlphaComponent(0.10).setStroke()
+            SURFACE_STROKE.setStroke()
         }
         path.lineWidth = 1.0
         path.stroke()
@@ -1081,14 +1147,14 @@ class FolderRowView: NSView {
         addSubview(iconView)
 
         captionLbl.font = NSFont.systemFont(ofSize: 10, weight: .semibold)
-        captionLbl.textColor = .tertiaryLabelColor
+        captionLbl.textColor = INK_SECONDARY
         captionLbl.frame = NSRect(x: 32, y: frame.height - 16, width: frame.width - 112, height: 12)
         addSubview(captionLbl)
 
         pathBtn.isBordered = false
         pathBtn.alignment = .left
         pathBtn.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
-        pathBtn.contentTintColor = .labelColor
+        pathBtn.contentTintColor = INK_PRIMARY
         pathBtn.lineBreakMode = .byTruncatingMiddle
         pathBtn.frame = NSRect(x: 32, y: 6, width: frame.width - 114, height: 16)
         pathBtn.target = self
@@ -1110,9 +1176,9 @@ class FolderRowView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 11, yRadius: 11)
-        NSColor.labelColor.withAlphaComponent(0.055).setFill()
+        SURFACE_FILL.setFill()
         path.fill()
-        NSColor.labelColor.withAlphaComponent(0.08).setStroke()
+        SURFACE_STROKE.setStroke()
         path.lineWidth = 1.0
         path.stroke()
     }
@@ -1243,9 +1309,9 @@ class CapturedVideoCardView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 11, yRadius: 11)
-        NSColor.labelColor.withAlphaComponent(0.055).setFill()
+        SURFACE_FILL.setFill()
         path.fill()
-        NSColor.labelColor.withAlphaComponent(0.09).setStroke()
+        SURFACE_STROKE.setStroke()
         path.lineWidth = 1.0
         path.stroke()
 
@@ -1317,9 +1383,9 @@ class EngineBarControl: NSControl {
 
     override func draw(_ dirtyRect: NSRect) {
         let bgPath = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 9, yRadius: 9)
-        NSColor.labelColor.withAlphaComponent(0.06).setFill()
+        SURFACE_FILL.setFill()
         bgPath.fill()
-        NSColor.labelColor.withAlphaComponent(0.09).setStroke()
+        SURFACE_STROKE.setStroke()
         bgPath.lineWidth = 1.0
         bgPath.stroke()
 
@@ -1333,23 +1399,23 @@ class EngineBarControl: NSControl {
                 let pill = NSBezierPath(roundedRect: segRect, xRadius: 7, yRadius: 7)
                 if isSel {
                     let accent = (i == 2) ? ACCENT_GOLD : ACCENT_TEAL
-                    accent.withAlphaComponent(0.22).setFill()
+                    accent.withAlphaComponent(0.24).setFill()
                     pill.fill()
-                    accent.withAlphaComponent(0.45).setStroke()
+                    accent.withAlphaComponent(0.55).setStroke()
                     pill.lineWidth = 1.0
                     pill.stroke()
                 } else {
-                    NSColor.labelColor.withAlphaComponent(0.07).setFill()
+                    SURFACE_HOVER.setFill()
                     pill.fill()
                 }
             }
 
-            let textColor: NSColor = isSel ? .labelColor : .secondaryLabelColor
+            let textColor: NSColor = isSel ? INK_PRIMARY : INK_SECONDARY
             let font = NSFont.systemFont(ofSize: 11.5, weight: isSel ? .semibold : .medium)
             let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: textColor]
 
             if i == 2 {
-                // Draw "Cloud" + subtle gear SF Symbol cleanly centered together
+                // Draw "Cloud" + crisp gear SF Symbol cleanly centered together
                 let title = labels[i] as NSString
                 let tSize = title.size(withAttributes: attrs)
                 let iconSize: CGFloat = 11
@@ -1361,7 +1427,7 @@ class EngineBarControl: NSControl {
                 if let gear = sfImage("gearshape.fill", pointSize: 10, weight: .semibold) {
                     let tinted = gear.copy() as! NSImage
                     tinted.lockFocus()
-                    (isSel ? ACCENT_GOLD : NSColor.secondaryLabelColor).set()
+                    (isSel ? ACCENT_GOLD : INK_SECONDARY).set()
                     NSRect(origin: .zero, size: tinted.size).fill(using: .sourceAtop)
                     tinted.unlockFocus()
                     tinted.draw(in: NSRect(x: startX + tSize.width + gap, y: segRect.midY - iconSize / 2, width: iconSize, height: iconSize))
@@ -1418,12 +1484,9 @@ class APIConfigPanel: NSObject, NSWindowDelegate {
         panel.backgroundColor = .clear
         panel.isReleasedWhenClosed = false
 
-        let vib = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: w, height: h))
-        vib.material = .hudWindow
-        vib.blendingMode = .behindWindow
-        vib.state = .active
-        vib.autoresizingMask = [.width, .height]
-        panel.contentView = vib
+        let glassPair = makeLiquidGlassBackdrop(frame: NSRect(x: 0, y: 0, width: w, height: h), cornerRadius: 16)
+        panel.contentView = glassPair.root
+        let vib = glassPair.content
 
         let titleLbl = NSTextField(labelWithString: "External Cloud ASR API")
         titleLbl.font = NSFont.systemFont(ofSize: 15, weight: .bold)
@@ -1712,6 +1775,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var wxBusy = false
     var watcherRunning = false
     var transcribingName: String?
+    var activeTransferLabel: String?
+    var activeTransferProgress: CGFloat?
     var lastStatus = "Idle"
     var seenFiles: Set<String> = []
     var pollTimer: Timer?
@@ -2060,13 +2125,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.delegate = self
         window.center()
 
-        // Native Apple Control Center vibrancy backdrop
-        let vib = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: w, height: h))
-        vib.material = .hudWindow
-        vib.blendingMode = .behindWindow
-        vib.state = .active
-        vib.autoresizingMask = [.width, .height]
-        window.contentView = vib
+        // Native macOS 26 Liquid Glass backdrop (NSGlassEffectView) with macOS 14-15 fallback
+        let glassPair = makeLiquidGlassBackdrop(frame: NSRect(x: 0, y: 0, width: w, height: h), cornerRadius: 18)
+        window.contentView = glassPair.root
+        let vib = glassPair.content
 
         // 1. Header Row (Logo + Siphon + Quiet Status + Power Pill)
         let headerY = h - 76
@@ -2291,21 +2353,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         linkResultCard = NSView(frame: NSRect(x: 18, y: 4, width: w - 36, height: 54))
         linkResultCard.wantsLayer = true
         linkResultCard.layer?.cornerRadius = 10
-        linkResultCard.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.06).cgColor
-        linkResultCard.layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.09).cgColor
+        linkResultCard.layer?.backgroundColor = SURFACE_FILL.cgColor
+        linkResultCard.layer?.borderColor = SURFACE_STROKE.cgColor
         linkResultCard.layer?.borderWidth = 1
         linkResultCard.isHidden = true
         linkView.addSubview(linkResultCard)
 
         linkResultTitleLbl = NSTextField(labelWithString: "")
         linkResultTitleLbl.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        linkResultTitleLbl.textColor = INK_PRIMARY
         linkResultTitleLbl.lineBreakMode = .byTruncatingTail
         linkResultTitleLbl.frame = NSRect(x: 10, y: 31, width: w - 56, height: 16)
         linkResultCard.addSubview(linkResultTitleLbl)
 
         linkResultMetaLbl = NSTextField(labelWithString: "")
         linkResultMetaLbl.font = NSFont.systemFont(ofSize: 10, weight: .regular)
-        linkResultMetaLbl.textColor = .secondaryLabelColor
+        linkResultMetaLbl.textColor = INK_SECONDARY
         linkResultMetaLbl.lineBreakMode = .byTruncatingTail
         linkResultMetaLbl.frame = NSRect(x: 10, y: 15, width: w - 132, height: 14)
         linkResultCard.addSubview(linkResultMetaLbl)
@@ -2409,7 +2472,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 goal = 0.12 + 0.88 * frac
             } else {
                 self.stateLock.lock()
-                goal = self.targetProgress
+                if self.transcribingName != nil {
+                    goal = self.targetProgress
+                } else if let tp = self.activeTransferProgress {
+                    goal = tp
+                } else {
+                    goal = self.targetProgress
+                }
                 self.stateLock.unlock()
             }
 
@@ -2432,6 +2501,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         stateLock.lock()
         let watchOn = watcherRunning
         let transcribing = transcribingName
+        let transferLabel = activeTransferLabel
+        let transferProg = activeTransferProgress
         let statusNote = lastStatus
         let liveProg = targetProgress
         stateLock.unlock()
@@ -2441,7 +2512,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             previewStart = nil
             previewUntil = nil
         }
-        let isBusy = (transcribing != nil) || isPreviewing
+        let isBusy = (transcribing != nil) || (transferLabel != nil) || isPreviewing
 
         if isBusy {
             lastIconState = "busy:\(settings.menu_anim_style)"
@@ -2463,6 +2534,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             statusLbl.stringValue = "Transcribing · \(pct)%"
             statusLbl.textColor = ACCENT_TEAL
             mStatus.title = "Transcribing · \(pct)%"
+        } else if let tLabel = transferLabel {
+            if let tp = transferProg, tp > 0.14 {
+                let pct = Int(round(min(99, max(1, tp * 100))))
+                statusLbl.stringValue = "\(tLabel) · \(pct)%"
+                mStatus.title = "\(tLabel) · \(pct)%"
+            } else {
+                statusLbl.stringValue = tLabel
+                mStatus.title = tLabel
+            }
+            statusLbl.textColor = ACCENT_TEAL
         } else if isPreviewing {
             let styleName = settings.menu_anim_style == "dot" ? "Corner Dot" : "Liquid Fill"
             let pct = Int(round(min(100, max(0, displayProgress * 100))))
@@ -2670,14 +2751,25 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let videosDir = videosDirURL()
         try? FileManager.default.createDirectory(at: videosDir, withIntermediateDirectories: true)
         setLinkProgress(6, status: "Resolving link…", color: ACCENT_TEAL)
+        stateLock.lock()
+        activeTransferLabel = "Resolving…"
+        activeTransferProgress = 0.12
+        stateLock.unlock()
+        DispatchQueue.main.async { [weak self] in self?.refreshUI() }
 
         downloadQueue.async { [weak self] in
             guard let self = self else { return }
+            var handedOffToASR = false
             defer {
                 self.stateLock.lock()
                 self.linkBusy = false
                 if !andTranscribe { self.activeDownloadOnlyCount = max(0, self.activeDownloadOnlyCount - 1) }
+                if !handedOffToASR {
+                    self.activeTransferLabel = nil
+                    self.activeTransferProgress = nil
+                }
                 self.stateLock.unlock()
+                DispatchQueue.main.async { [weak self] in self?.refreshUI() }
             }
 
             let pythonBin = FileManager.default.isExecutableFile(atPath: VENV_PYTHON) ? VENV_PYTHON : "/usr/bin/python3"
@@ -2720,9 +2812,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     if s.hasPrefix("STATUS:") {
                         let msg = String(s.dropFirst("STATUS:".count))
                         self?.setLinkProgress(12, status: msg, color: ACCENT_TEAL)
+                        self?.stateLock.lock()
+                        self?.activeTransferLabel = msg.hasPrefix("Downloading") ? "Downloading" : "Fetching…"
+                        self?.activeTransferProgress = 0.14
+                        self?.stateLock.unlock()
                     } else if s.hasPrefix("PROGRESS:") {
                         if let pct = Int(s.dropFirst("PROGRESS:".count)) {
                             self?.setLinkProgress(pct, status: "Downloading · \(pct)%", color: ACCENT_TEAL)
+                            let mapped = 0.12 + 0.86 * (CGFloat(max(0, min(100, pct))) / 100.0)
+                            self?.stateLock.lock()
+                            self?.activeTransferLabel = "Downloading"
+                            self?.activeTransferProgress = mapped
+                            self?.stateLock.unlock()
                         }
                     } else if s.hasPrefix("RESULT:") {
                         let payload = String(s.dropFirst("RESULT:".count))
@@ -2788,13 +2889,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
 
             if andTranscribe && !filePath.isEmpty {
+                handedOffToASR = true
                 self.setLinkProgress(100, status: "Transcribing \(title.prefix(24))…", color: ACCENT_GOLD)
                 let fileURL = URL(fileURLWithPath: filePath)
                 self.workerQueue.async { [weak self] in
+                    self?.stateLock.lock()
+                    self?.activeTransferLabel = nil
+                    self?.activeTransferProgress = nil
+                    self?.stateLock.unlock()
                     self?.transcribeFile(fileURL)
                     self?.setLinkProgress(nil, status: "Done · Transcript saved & copied", color: ACCENT_TEAL)
                 }
             } else {
+                self.stateLock.lock()
+                self.activeTransferProgress = 1.0
+                self.stateLock.unlock()
+                Thread.sleep(forTimeInterval: 0.35)
                 self.setLinkProgress(nil, status: "Saved to \(abbreviatePath(videosDir.path))", color: ACCENT_TEAL)
                 notify(
                     title: "Siphon · \(platform) Saved",
@@ -3021,7 +3131,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func pollDownloadTask(videoId: String, videoTitle: String, taskId: Int, downloadDir: String, andTranscribe: Bool) {
-        defer { finishDownloadOnlySlotIfNeeded(andTranscribe: andTranscribe) }
+        stateLock.lock()
+        activeTransferLabel = "Downloading"
+        activeTransferProgress = 0.12
+        stateLock.unlock()
+        defer {
+            finishDownloadOnlySlotIfNeeded(andTranscribe: andTranscribe)
+            stateLock.lock()
+            activeTransferLabel = nil
+            activeTransferProgress = nil
+            stateLock.unlock()
+        }
 
         guard let url = URL(string: "http://127.0.0.1:\(WX_API_PORT)/api/v1/download_task/list?task_id=\(taskId)") else {
             updateVideoState(id: videoId, state: .failed(message: "Bad poll URL"))
@@ -3083,7 +3203,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
             switch status {
             case 0, 1, 2, 4: // pending, preparing, downloading, merging
-                updateVideoState(id: videoId, state: .downloading(progress: max(1, min(99, progress))), taskId: taskId)
+                let pct = max(1, min(99, progress))
+                updateVideoState(id: videoId, state: .downloading(progress: pct), taskId: taskId)
+                stateLock.lock()
+                activeTransferLabel = "Downloading"
+                activeTransferProgress = 0.12 + 0.86 * (CGFloat(pct) / 100.0)
+                stateLock.unlock()
             case 5: // completed
                 var finalPath = foundPath ?? ""
                 if finalPath.isEmpty || !FileManager.default.fileExists(atPath: finalPath) {

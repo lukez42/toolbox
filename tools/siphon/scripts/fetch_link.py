@@ -28,7 +28,9 @@ from pathlib import Path
 from typing import Any
 
 
-URL_RE = re.compile(r"https?://[^\s<>\"'\]）】》]+")
+URL_RE = re.compile(r"(?:https?://|www\.)[^\s<>\"'\]）】》]+")
+YOUTUBE_ID_RE = re.compile(r"(?:youtu\.be/|youtube\.com/(?:watch\?.*?v=|shorts/|embed/|live/))([A-Za-z0-9_-]{11})")
+BILI_LANG_RE = re.compile(r"(https?://(?:www\.|m\.)?bilibili\.com)/[a-z]{2}(?:-[A-Za-z]+)?(/video/)")
 CHROME_CANDIDATES = [
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     "/Applications/Chromium.app/Contents/MacOS/Chromium",
@@ -49,6 +51,10 @@ def extract_url(raw_text: str) -> str | None:
     if not m:
         return None
     url = m.group(0).rstrip(".,;:!?，。；：！？")
+    if url.startswith("www."):
+        url = "https://" + url
+    # Normalize Bilibili localized URLs (e.g. bilibili.com/en/video/BV... -> bilibili.com/video/BV...)
+    url = BILI_LANG_RE.sub(r"\1\2", url)
     return url
 
 
@@ -56,13 +62,44 @@ def detect_platform(url: str) -> str:
     low = url.lower()
     if "douyin.com" in low or "iesdouyin.com" in low:
         return "douyin"
-    if "xiaohongshu.com" in low or "xhslink.com" in low:
+    if "xiaohongshu.com" in low or "xhslink.com" in low or "rednote.com" in low:
         return "xiaohongshu"
     if "bilibili.com" in low or "b23.tv" in low:
         return "bilibili"
     if "youtube.com" in low or "youtu.be" in low:
         return "youtube"
     return "web"
+
+
+def fetch_youtube_localized_title(url: str, lang_code: str) -> str | None:
+    """Fetches YouTube's auto-translated/localized title (e.g. English) from videoPrimaryInfoRenderer."""
+    m = YOUTUBE_ID_RE.search(url)
+    if not m or lang_code not in ("en", "zh"):
+        return None
+    vid = m.group(1)
+    hl = "en" if lang_code == "en" else "zh-CN"
+    accept_lang = "en-US,en;q=0.9" if lang_code == "en" else "zh-CN,zh;q=0.9"
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        req = urllib.request.Request(
+            f"https://www.youtube.com/watch?v={vid}&hl={hl}",
+            headers={
+                "Accept-Language": accept_lang,
+                "User-Agent": (
+                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                ),
+            },
+        )
+        html = opener.open(req, timeout=10).read().decode("utf-8", errors="replace")
+        tm = re.search(r'"videoPrimaryInfoRenderer":\{"title":\{"runs":\[\{"text":"((?:\\.|[^"\\])+)"', html)
+        if tm:
+            decoded = json.loads(f'"{tm.group(1)}"')
+            if decoded and decoded.strip():
+                return decoded.strip()
+    except Exception:
+        pass
+    return None
 
 
 def sanitize_filename(name: str, fallback: str = "video") -> str:
@@ -264,16 +301,24 @@ def fetch_douyin(url: str, out_dir: Path, mode: str) -> dict[str, Any]:
 
 
 def fetch_xiaohongshu_playwright(url: str, out_dir: Path) -> dict[str, Any]:
-    emit("STATUS", "Resolving Xiaohongshu anonymously…")
+    emit("STATUS", "Resolving RedNote / XHS anonymously…")
     from playwright.sync_api import sync_playwright
 
     note_info: dict[str, Any] = {}
+    network_mp4s: list[str] = []
     with sync_playwright() as p:
         context = launch_persistent_stealth_context(p)
         page = context.pages[0] if context.pages else context.new_page()
+
+        def on_resp(resp) -> None:
+            rurl = resp.url
+            if resp.status in (200, 206) and (".mp4" in rurl) and ("rednotecdn.com" in rurl or "xhscdn.com" in rurl):
+                network_mp4s.append(rurl)
+
+        page.on("response", on_resp)
         try:
             page.goto(url, wait_until="domcontentloaded", timeout=30000)
-            page.wait_for_timeout(2000)
+            page.wait_for_timeout(3000)
             state = page.evaluate(
                 """() => {
                     try {
@@ -306,28 +351,42 @@ def fetch_xiaohongshu_playwright(url: str, out_dir: Path) -> dict[str, Any]:
             )
             if isinstance(state, dict):
                 note_info = state
+            if not note_info.get("title"):
+                note_info["title"] = re.sub(r"\s*[-–—]\s*(rednote|小红书).*$", "", page.title() or "", flags=re.I).strip()
         finally:
             context.close()
 
-    urls = note_info.get("urls") or []
-    if not urls:
-        raise RuntimeError("No downloadable Xiaohongshu video found (may be an image post or login-gated).")
+    urls = list(note_info.get("urls") or []) + network_mp4s
+    # Upgrade http:// rednotecdn/xhscdn URLs to https:// first
+    dedup_urls: list[str] = []
+    for u in urls:
+        if not u:
+            continue
+        https_u = "https://" + u[len("http://"):] if u.startswith("http://") else u
+        if https_u not in dedup_urls:
+            dedup_urls.append(https_u)
+        if u != https_u and u not in dedup_urls:
+            dedup_urls.append(u)
 
-    title = sanitize_filename(note_info.get("title") or "", fallback="xhs_video")
+    if not dedup_urls:
+        raise RuntimeError("No downloadable RedNote/XHS video found (may be an image post or login-gated).")
+
+    title = sanitize_filename(note_info.get("title") or "", fallback="rednote_video")
     author = note_info.get("author") or ""
     duration_sec = int(note_info.get("duration") or 0)
 
     emit("STATUS", f"Downloading {title[:32]}…")
     dest = unique_path(out_dir, title, "mp4")
+    referer = "https://www.rednote.com/" if "rednote.com" in url.lower() else "https://www.xiaohongshu.com/"
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         ),
-        "Referer": "https://www.xiaohongshu.com/",
+        "Referer": referer,
     }
     last_err: Exception | None = None
-    for cand in urls[:4]:
+    for cand in dedup_urls[:6]:
         try:
             download_stream(cand, dest, headers)
             last_err = None
@@ -335,11 +394,11 @@ def fetch_xiaohongshu_playwright(url: str, out_dir: Path) -> dict[str, Any]:
         except Exception as exc:
             last_err = exc
     if last_err is not None:
-        raise RuntimeError(f"Xiaohongshu download failed: {last_err}")
+        raise RuntimeError(f"RedNote/XHS download failed: {last_err}")
 
     return {
         "ok": True,
-        "platform": "xiaohongshu",
+        "platform": "rednote",
         "title": title,
         "author": author,
         "duration": duration_sec,
@@ -373,8 +432,17 @@ def fetch_ytdlp(url: str, platform: str, out_dir: Path, mode: str, preferred_lan
 
     lang_code = preferred_lang.strip().lower()
     use_lang_filter = lang_code in ("en", "zh")
+    localized_title: str | None = None
     if platform == "youtube" and use_lang_filter:
+        localized_title = fetch_youtube_localized_title(url, lang_code)
         cmd += ["--extractor-args", f"youtube:lang={lang_code}"]
+
+    if localized_title:
+        safe_stem = sanitize_filename(localized_title, fallback="video")
+        out_tmpl = str(out_dir / f"{safe_stem}.%(ext)s")
+        # Update -o argument to use the localized English/Chinese title directly!
+        o_idx = cmd.index("-o")
+        cmd[o_idx + 1] = out_tmpl
 
     if mode == "audio":
         if use_lang_filter:
@@ -452,7 +520,7 @@ def fetch_ytdlp(url: str, platform: str, out_dir: Path, mode: str, preferred_lan
     return {
         "ok": True,
         "platform": platform,
-        "title": title or Path(final_path).stem,
+        "title": localized_title or title or Path(final_path).stem,
         "author": "" if author == "NA" else author,
         "duration": duration_sec,
         "file_path": final_path,
@@ -477,10 +545,14 @@ def main() -> None:
         if platform == "douyin":
             res = fetch_douyin(url, args.out, args.mode)
         elif platform == "xiaohongshu":
-            try:
-                res = fetch_ytdlp(url, platform, args.out, args.mode, args.lang)
-            except Exception:
+            # Prefer anonymous Playwright directly for rednote.com (yt-dlp redirects to /login)
+            if "rednote.com" in url.lower():
                 res = fetch_xiaohongshu_playwright(url, args.out)
+            else:
+                try:
+                    res = fetch_ytdlp(url, platform, args.out, args.mode, args.lang)
+                except Exception:
+                    res = fetch_xiaohongshu_playwright(url, args.out)
         else:
             res = fetch_ytdlp(url, platform, args.out, args.mode, args.lang)
         emit("RESULT", res)
