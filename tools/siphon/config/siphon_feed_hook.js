@@ -66,9 +66,34 @@
   }
 
   // --- Native Bottom Action Bar Download Button (next to Like / Share / Heart / Comment) ---
-  // In official wx_channels_download, channels.home.js / channels.feed.js only inject next to
-  // Comment when `.slides-item .click-box.op-item` matches; otherwise they fall back to the
-  // floating right-side `.wx-sider` button. This helper matches WeChat 4.2.x layouts too.
+  // Hide the floating right-edge `.wx-sider` fallback button immediately via CSS so it
+  // NEVER flashes while the video page is loading. Only reveal it as a safety net if no
+  // bottom action bar is found after 6 seconds.
+  var bottomBtnMounted = false;
+  var fallbackRevealTimer = null;
+
+  function installSiderHideStyle() {
+    if (document.getElementById("siphon-sider-guard")) return;
+    var root = document.head || document.documentElement;
+    if (!root) return;
+    var style = document.createElement("style");
+    style.id = "siphon-sider-guard";
+    style.textContent =
+      "html:not(.siphon-allow-sider-fallback) .wx-sider { display: none !important; visibility: hidden !important; opacity: 0 !important; pointer-events: none !important; }";
+    root.appendChild(style);
+  }
+  installSiderHideStyle();
+
+  function scheduleSiderFallbackSafetyNet() {
+    if (fallbackRevealTimer || bottomBtnMounted) return;
+    fallbackRevealTimer = setTimeout(function () {
+      fallbackRevealTimer = null;
+      if (!bottomBtnMounted && !document.querySelector(".siphon-bottom-download-btn, .wx-home-download-btn, .wx-feed-download-btn")) {
+        document.documentElement.classList.add("siphon-allow-sider-fallback");
+      }
+    }, 6000);
+  }
+
   function wireDownloadButton($btn) {
     $btn.classList.add("siphon-bottom-download-btn");
     $btn.setAttribute("role", "button");
@@ -90,6 +115,12 @@
   }
 
   function hideFallbackSider() {
+    bottomBtnMounted = true;
+    if (fallbackRevealTimer) {
+      clearTimeout(fallbackRevealTimer);
+      fallbackRevealTimer = null;
+    }
+    document.documentElement.classList.remove("siphon-allow-sider-fallback");
     var siders = document.querySelectorAll(".wx-sider");
     for (var i = 0; i < siders.length; i++) {
       siders[i].style.display = "none";
@@ -228,7 +259,9 @@
   }
 
   function startButtonObserver() {
+    installSiderHideStyle();
     ensureBottomDownloadButton();
+    scheduleSiderFallbackSafetyNet();
     if (!document.body) return;
     var debounce = null;
     var obs = new MutationObserver(function () {
@@ -236,10 +269,10 @@
       debounce = setTimeout(function () {
         debounce = null;
         ensureBottomDownloadButton();
-      }, 200);
+      }, 120);
     });
     obs.observe(document.body, { childList: true, subtree: true });
-    setInterval(ensureBottomDownloadButton, 1500);
+    setInterval(ensureBottomDownloadButton, 1200);
   }
 
   function attachListeners() {

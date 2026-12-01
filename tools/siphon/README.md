@@ -14,9 +14,9 @@
   1. **Inside WeChat Desktop:** Click the injected **Download** button right in the Channels video player.
   2. **Inside Siphon's `Feed` tab:** Every video you open in WeChat Channels passively appears in Siphon with one-click **Save** (video only) or **Transcribe** (download + MLX ASR) and live progress.
 - **Configurable default download folder:** Defaults to `~/Downloads/Siphon` on first install and can be changed anytime inside Siphon (**Save To → Change…** or Menu Bar → **Change Download Folder…**). Both in-WeChat and in-Siphon downloads automatically save there.
-- **Fast local Apple Silicon transcription (MLX):** Uses `mlx-qwen3-asr` on the Metal GPU:
-  - **`Qwen3-ASR-1.7B` (Best Accuracy)** — ~12× real-time on M1 Max (a 7m45s video transcribes in ~38s).
-  - **`Qwen3-ASR-0.6B` (Fastest)** — ~25× real-time on M1 Max (a 4m07s video transcribes in ~10s).
+- **Fast local Apple Silicon transcription (MLX) OR External Cloud API:**
+  - **Local MLX (`1.7B` / `0.6B`):** Runs `mlx-qwen3-asr` on the Metal GPU at $0 (`Qwen3-ASR-1.7B` ~12× real-time, `Qwen3-ASR-0.6B` ~25× real-time).
+  - **External Cloud API (`API` + gear icon):** Configure your own OpenAI-compatible endpoint (OpenAI `gpt-4o-mini-transcribe` / `gpt-4o-transcribe`, Groq `whisper-large-v3-turbo`, SiliconFlow `SenseVoiceSmall`, self-hosted Whisper/vLLM) or **Google Gemini** (`gemini-2.5-flash`). Audio is automatically compressed to lightweight 16 kHz mono MP3 (and auto-chunked for long recordings); your API key is stored locally in `~/Siphon/.api_key` (`chmod 600`), never in `settings.json` or Git.
 - **Multi-format output:** Generates `.txt` (plain transcript), `.srt` / `.vtt` (forced-aligned subtitles via `Qwen3-ForcedAligner-0.6B`), and `.json` (word/segment metadata).
 - **Native macOS Control Center UI:** Translucent `NSVisualEffectView` control panel + native menu bar icon with two selectable progress indicators:
   - **Rising Liquid (`Wave`)**: Real-time liquid level rising inside the teardrop synced to `mlx-qwen3-asr` chunk progress.

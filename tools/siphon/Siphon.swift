@@ -20,6 +20,7 @@ let INBOX_URL = ROOT_URL.appendingPathComponent("inbox")
 let OUT_URL = ROOT_URL.appendingPathComponent("transcripts")
 let LOGS_URL = ROOT_URL.appendingPathComponent("logs")
 let SETTINGS_URL = ROOT_URL.appendingPathComponent("settings.json")
+let API_KEY_URL = ROOT_URL.appendingPathComponent(".api_key")
 let ASR_BIN = ROOT_URL.appendingPathComponent(".venv/bin/mlx-qwen3-asr").path
 let WX_DIR = ROOT_URL.appendingPathComponent("tools/wx_channels_download").path
 let WX_BIN = ROOT_URL.appendingPathComponent("tools/wx_channels_download/wx_video_download").path
@@ -76,11 +77,15 @@ func formatBytes(_ bytes: Int64) -> String {
 }
 
 struct AppSettings: Codable {
-    var model: String = "1.7b"
+    var model: String = "1.7b" // "1.7b", "0.6b", or "api"
     var srt: Bool = true
     var auto_copy: Bool = true
     var menu_anim_style: String = "wave" // "wave" or "dot"
     var download_dir: String = defaultDownloadDirPath()
+    var api_provider: String = "openai" // "openai" (OpenAI-compatible) or "gemini"
+    var api_base_url: String = "https://api.openai.com/v1"
+    var api_model: String = "gpt-4o-mini-transcribe"
+    var api_language: String = "zh"
 
     init() {}
     init(from decoder: Decoder) throws {
@@ -91,7 +96,52 @@ struct AppSettings: Codable {
         menu_anim_style = (try? c.decode(String.self, forKey: .menu_anim_style)) ?? "wave"
         let decodedDir = (try? c.decode(String.self, forKey: .download_dir)) ?? ""
         download_dir = decodedDir.isEmpty ? defaultDownloadDirPath() : (decodedDir as NSString).expandingTildeInPath
+        api_provider = (try? c.decode(String.self, forKey: .api_provider)) ?? "openai"
+        let decodedBase = (try? c.decode(String.self, forKey: .api_base_url)) ?? ""
+        api_base_url = decodedBase.isEmpty ? "https://api.openai.com/v1" : decodedBase
+        let decodedModel = (try? c.decode(String.self, forKey: .api_model)) ?? ""
+        api_model = decodedModel.isEmpty ? "gpt-4o-mini-transcribe" : decodedModel
+        api_language = (try? c.decode(String.self, forKey: .api_language)) ?? "zh"
     }
+}
+
+func loadAPIKey() -> String {
+    if let env = ProcessInfo.processInfo.environment["SIPHON_API_KEY"], !env.isEmpty {
+        return env.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    if let raw = try? String(contentsOf: API_KEY_URL, encoding: .utf8) {
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    return ""
+}
+
+func saveAPIKey(_ key: String) {
+    let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+    let fm = FileManager.default
+    if trimmed.isEmpty {
+        try? fm.removeItem(at: API_KEY_URL)
+        return
+    }
+    try? trimmed.write(to: API_KEY_URL, atomically: true, encoding: .utf8)
+    try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: API_KEY_URL.path)
+}
+
+func findExecutable(_ name: String) -> String {
+    for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
+        let p = "\(dir)/\(name)"
+        if FileManager.default.isExecutableFile(atPath: p) { return p }
+    }
+    return "/opt/homebrew/bin/\(name)"
+}
+
+func formatSRTTime(_ seconds: Double) -> String {
+    let totalMs = max(0, Int(round(seconds * 1000.0)))
+    let ms = totalMs % 1000
+    let totalSec = totalMs / 1000
+    let s = totalSec % 60
+    let m = (totalSec / 60) % 60
+    let h = totalSec / 3600
+    return String(format: "%02d:%02d:%02d,%03d", h, m, s, ms)
 }
 
 // MARK: - Captured WeChat Channels Feed Model & Localhost Receiver
@@ -1200,6 +1250,248 @@ class CapturedVideoCardView: NSView {
     }
 }
 
+// MARK: - External ASR API Configuration Panel
+
+class APIConfigPanel: NSObject, NSWindowDelegate {
+    private let panel: NSWindow
+    private let presetPopup: NSPopUpButton
+    private let providerSeg: NSSegmentedControl
+    private let baseUrlField: NSTextField
+    private let modelField: NSTextField
+    private let apiKeyField: NSSecureTextField
+    private let langField: NSTextField
+    private let statusLbl: NSTextField
+
+    var onSave: ((String, String, String, String, String) -> Void)?
+
+    private let presets: [(name: String, provider: String, baseUrl: String, model: String)] = [
+        ("OpenAI (gpt-4o-mini-transcribe)", "openai", "https://api.openai.com/v1", "gpt-4o-mini-transcribe"),
+        ("OpenAI (gpt-4o-transcribe)", "openai", "https://api.openai.com/v1", "gpt-4o-transcribe"),
+        ("Groq (whisper-large-v3-turbo)", "openai", "https://api.groq.com/openai/v1", "whisper-large-v3-turbo"),
+        ("SiliconFlow (SenseVoiceSmall)", "openai", "https://api.siliconflow.cn/v1", "FunAudioLLM/SenseVoiceSmall"),
+        ("Google Gemini (gemini-2.5-flash)", "gemini", "https://generativelanguage.googleapis.com", "gemini-2.5-flash"),
+        ("Custom OpenAI-Compatible", "openai", "", ""),
+    ]
+
+    init(settings: AppSettings, currentKey: String) {
+        let w: CGFloat = 400
+        let h: CGFloat = 336
+        panel = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: w, height: h),
+            styleMask: [.titled, .closable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        panel.title = "External ASR API"
+        panel.titlebarAppearsTransparent = true
+        panel.isMovableByWindowBackground = true
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.isReleasedWhenClosed = false
+
+        let vib = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: w, height: h))
+        vib.material = .hudWindow
+        vib.blendingMode = .behindWindow
+        vib.state = .active
+        vib.autoresizingMask = [.width, .height]
+        panel.contentView = vib
+
+        let titleLbl = NSTextField(labelWithString: "External Cloud ASR API")
+        titleLbl.font = NSFont.systemFont(ofSize: 15, weight: .bold)
+        titleLbl.frame = NSRect(x: 20, y: h - 50, width: w - 40, height: 20)
+        vib.addSubview(titleLbl)
+
+        let subLbl = NSTextField(labelWithString: "Use OpenAI-compatible endpoints or Google Gemini instead of local MLX.")
+        subLbl.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        subLbl.textColor = .secondaryLabelColor
+        subLbl.frame = NSRect(x: 20, y: h - 68, width: w - 40, height: 15)
+        vib.addSubview(subLbl)
+
+        func addRowLabel(_ text: String, y: CGFloat) {
+            let l = NSTextField(labelWithString: text)
+            l.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+            l.textColor = .secondaryLabelColor
+            l.frame = NSRect(x: 20, y: y + 3, width: 88, height: 16)
+            vib.addSubview(l)
+        }
+
+        let fieldX: CGFloat = 112
+        let fieldW: CGFloat = w - fieldX - 20
+
+        presetPopup = NSPopUpButton(frame: NSRect(x: fieldX, y: h - 104, width: fieldW, height: 24), pullsDown: false)
+        providerSeg = NSSegmentedControl(labels: ["OpenAI-Compat", "Google Gemini"], trackingMode: .selectOne, target: nil, action: nil)
+        providerSeg.frame = NSRect(x: fieldX, y: h - 138, width: fieldW, height: 24)
+        providerSeg.setWidth((fieldW - 4) / 2, forSegment: 0)
+        providerSeg.setWidth((fieldW - 4) / 2, forSegment: 1)
+
+        baseUrlField = NSTextField(frame: NSRect(x: fieldX, y: h - 172, width: fieldW, height: 22))
+        baseUrlField.placeholderString = "https://api.openai.com/v1"
+        baseUrlField.stringValue = settings.api_base_url
+
+        modelField = NSTextField(frame: NSRect(x: fieldX, y: h - 204, width: fieldW, height: 22))
+        modelField.placeholderString = "gpt-4o-mini-transcribe"
+        modelField.stringValue = settings.api_model
+
+        apiKeyField = NSSecureTextField(frame: NSRect(x: fieldX, y: h - 236, width: fieldW, height: 22))
+        apiKeyField.placeholderString = "sk-… or Gemini key (saved chmod 600)"
+        apiKeyField.stringValue = currentKey
+
+        langField = NSTextField(frame: NSRect(x: fieldX, y: h - 268, width: fieldW, height: 22))
+        langField.placeholderString = "zh (or en, auto)"
+        langField.stringValue = settings.api_language
+
+        statusLbl = NSTextField(labelWithString: "Key stored locally in ~/Siphon/.api_key (chmod 600)")
+        statusLbl.font = NSFont.systemFont(ofSize: 10.5, weight: .regular)
+        statusLbl.textColor = .tertiaryLabelColor
+        statusLbl.lineBreakMode = .byTruncatingTail
+        statusLbl.frame = NSRect(x: 20, y: 46, width: w - 40, height: 15)
+
+        super.init()
+
+        panel.delegate = self
+
+        for p in presets { presetPopup.addItem(withTitle: p.name) }
+        if let matchIdx = presets.firstIndex(where: { $0.provider == settings.api_provider && $0.baseUrl == settings.api_base_url && $0.model == settings.api_model }) {
+            presetPopup.selectItem(at: matchIdx)
+        } else {
+            presetPopup.selectItem(at: presets.count - 1)
+        }
+        presetPopup.target = self
+        presetPopup.action = #selector(handlePresetChange)
+        providerSeg.selectedSegment = settings.api_provider == "gemini" ? 1 : 0
+
+        addRowLabel("Preset", y: h - 104)
+        vib.addSubview(presetPopup)
+        addRowLabel("Format", y: h - 138)
+        vib.addSubview(providerSeg)
+        addRowLabel("Base URL", y: h - 172)
+        vib.addSubview(baseUrlField)
+        addRowLabel("Model", y: h - 204)
+        vib.addSubview(modelField)
+        addRowLabel("API Key", y: h - 236)
+        vib.addSubview(apiKeyField)
+        addRowLabel("Language", y: h - 268)
+        vib.addSubview(langField)
+        vib.addSubview(statusLbl)
+
+        let testBtn = NSButton(title: "Test", target: self, action: #selector(handleTest))
+        testBtn.bezelStyle = .rounded
+        testBtn.frame = NSRect(x: 20, y: 14, width: 72, height: 26)
+        vib.addSubview(testBtn)
+
+        let cancelBtn = NSButton(title: "Cancel", target: self, action: #selector(handleCancel))
+        cancelBtn.bezelStyle = .rounded
+        cancelBtn.frame = NSRect(x: w - 188, y: 14, width: 76, height: 26)
+        vib.addSubview(cancelBtn)
+
+        let saveBtn = NSButton(title: "Save", target: self, action: #selector(handleSave))
+        saveBtn.bezelStyle = .rounded
+        saveBtn.keyEquivalent = "\r"
+        saveBtn.frame = NSRect(x: w - 104, y: 14, width: 84, height: 26)
+        vib.addSubview(saveBtn)
+    }
+
+    func show(relativeTo parent: NSWindow?) {
+        if let parent = parent {
+            let pf = parent.frame
+            let x = pf.midX - panel.frame.width / 2
+            let y = pf.midY - panel.frame.height / 2
+            panel.setFrameOrigin(NSPoint(x: x, y: y))
+        } else {
+            panel.center()
+        }
+        panel.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @objc private func handlePresetChange() {
+        let idx = presetPopup.indexOfSelectedItem
+        guard idx >= 0 && idx < presets.count else { return }
+        let p = presets[idx]
+        providerSeg.selectedSegment = p.provider == "gemini" ? 1 : 0
+        if !p.baseUrl.isEmpty { baseUrlField.stringValue = p.baseUrl }
+        if !p.model.isEmpty { modelField.stringValue = p.model }
+    }
+
+    @objc private func handleTest() {
+        let provider = providerSeg.selectedSegment == 1 ? "gemini" : "openai"
+        let base = baseUrlField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let model = modelField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = apiKeyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard !base.isEmpty, !key.isEmpty else {
+            statusLbl.stringValue = "Enter both Base URL and API Key first."
+            statusLbl.textColor = .systemOrange
+            return
+        }
+
+        statusLbl.stringValue = "Testing connection…"
+        statusLbl.textColor = .secondaryLabelColor
+
+        let testURLStr: String
+        if provider == "gemini" {
+            let m = model.isEmpty ? "gemini-2.5-flash" : model
+            testURLStr = "\(base)/v1beta/models/\(m)"
+        } else {
+            let cleanBase = base.hasSuffix("/audio/transcriptions")
+                ? String(base.dropLast("/audio/transcriptions".count))
+                : base
+            testURLStr = "\(cleanBase)/models"
+        }
+
+        guard let url = URL(string: testURLStr) else {
+            statusLbl.stringValue = "Invalid Base URL."
+            statusLbl.textColor = .systemRed
+            return
+        }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 10
+        if provider == "gemini" {
+            req.setValue(key, forHTTPHeaderField: "x-goog-api-key")
+        } else {
+            req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        }
+
+        URLSession.shared.dataTask(with: req) { [weak self] _, resp, err in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if let err = err {
+                    self.statusLbl.stringValue = "Connection error: \(err.localizedDescription)"
+                    self.statusLbl.textColor = .systemRed
+                    return
+                }
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                if code >= 200 && code < 300 {
+                    self.statusLbl.stringValue = "Connected (HTTP \(code)) — ready to transcribe!"
+                    self.statusLbl.textColor = ACCENT_TEAL
+                } else if code == 401 || code == 403 {
+                    self.statusLbl.stringValue = "Auth failed (HTTP \(code)) — check your API key."
+                    self.statusLbl.textColor = .systemRed
+                } else {
+                    self.statusLbl.stringValue = "Endpoint reachable (HTTP \(code)). Save to test transcription."
+                    self.statusLbl.textColor = ACCENT_GOLD
+                }
+            }
+        }.resume()
+    }
+
+    @objc private func handleCancel() {
+        panel.orderOut(nil)
+    }
+
+    @objc private func handleSave() {
+        let provider = providerSeg.selectedSegment == 1 ? "gemini" : "openai"
+        let base = baseUrlField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = modelField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = apiKeyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lang = langField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        onSave?(provider, base, model, key, lang)
+        panel.orderOut(nil)
+    }
+}
+
 // MARK: - AppDelegate
 
 class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
@@ -1225,6 +1517,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var mWatch: NSMenuItem!
     var mModel17: NSMenuItem!
     var mModel06: NSMenuItem!
+    var mModelAPI: NSMenuItem!
     var mAnimWave: NSMenuItem!
     var mAnimDot: NSMenuItem!
     var mSrt: NSMenuItem!
@@ -1232,6 +1525,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // Minimal Frosted Control Center Window
     var window: NSWindow!
+    var apiConfigPanel: APIConfigPanel?
     var statusLbl: NSTextField!
     var powerPill: PowerPillButton!
     var tabSeg: NSSegmentedControl!
@@ -1240,6 +1534,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var captureTile: GlassTileButton!
     var autoTile: GlassTileButton!
     var modelSeg: NSSegmentedControl!
+    var apiGearBtn: CompactPillButton!
     var srtPill: IconPillToggle!
     var copyPill: IconPillToggle!
     var animPill: IconPillToggle!
@@ -1452,10 +1747,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         let modelParent = NSMenuItem(title: "ASR Model", action: nil, keyEquivalent: "")
         let modelSub = NSMenu()
-        mModel17 = makeMenuItem("Qwen3-ASR 1.7B  (Pro)", #selector(handleModel17))
-        mModel06 = makeMenuItem("Qwen3-ASR 0.6B  (Fast)", #selector(handleModel06))
+        mModel17 = makeMenuItem("Qwen3-ASR 1.7B  (Local Pro)", #selector(handleModel17))
+        mModel06 = makeMenuItem("Qwen3-ASR 0.6B  (Local Fast)", #selector(handleModel06))
+        mModelAPI = makeMenuItem("External Cloud API", #selector(handleModelAPI))
         modelSub.addItem(mModel17)
         modelSub.addItem(mModel06)
+        modelSub.addItem(mModelAPI)
+        modelSub.addItem(NSMenuItem.separator())
+        modelSub.addItem(makeMenuItem("Configure External API…", #selector(handleOpenAPIConfig)))
         modelParent.submenu = modelSub
 
         let animParent = NSMenuItem(title: "Menu Bar Animation", action: nil, keyEquivalent: "")
@@ -1592,20 +1891,32 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         autoTile.onClick = { [weak self] in self?.handleWatchToggle() }
         controlView.addSubview(autoTile)
 
-        // Model Selector Row
+        // Model Selector Row (1.7B Pro | 0.6B Fast | Cloud API + Settings Gear)
         let modelY = tileY - 40
         let cpuIcon = NSImageView(frame: NSRect(x: 20, y: modelY + 5, width: 16, height: 16))
         cpuIcon.image = sfImage("cpu", pointSize: 13, weight: .medium)
         cpuIcon.contentTintColor = .secondaryLabelColor
-        cpuIcon.toolTip = "Local Apple Silicon MLX Model"
+        cpuIcon.toolTip = "ASR Engine (Local Apple Silicon MLX or External Cloud API)"
         controlView.addSubview(cpuIcon)
 
-        modelSeg = NSSegmentedControl(labels: ["1.7B Pro", "0.6B Fast"], trackingMode: .selectOne, target: self, action: #selector(handleModelChange(_:)))
-        modelSeg.frame = NSRect(x: 44, y: modelY, width: w - 62, height: 26)
-        modelSeg.setWidth((w - 66) / 2, forSegment: 0)
-        modelSeg.setWidth((w - 66) / 2, forSegment: 1)
-        modelSeg.toolTip = "1.7B Pro: Best accuracy (~12x) · 0.6B Fast: Ultra fast (~25x)"
+        let segW = w - 44 - 18 - 32
+        modelSeg = NSSegmentedControl(labels: ["1.7B", "0.6B", "API"], trackingMode: .selectOne, target: self, action: #selector(handleModelChange(_:)))
+        modelSeg.frame = NSRect(x: 44, y: modelY, width: segW, height: 26)
+        modelSeg.setWidth((segW - 6) / 3, forSegment: 0)
+        modelSeg.setWidth((segW - 6) / 3, forSegment: 1)
+        modelSeg.setWidth((segW - 6) / 3, forSegment: 2)
+        modelSeg.toolTip = "1.7B: Local Pro (~12x) · 0.6B: Local Fast (~25x) · API: External Cloud Model"
         controlView.addSubview(modelSeg)
+
+        apiGearBtn = CompactPillButton(
+            frame: NSRect(x: w - 18 - 26, y: modelY + 1, width: 26, height: 24),
+            symbol: "gearshape",
+            title: "",
+            tooltip: "Configure External ASR API (OpenAI-compatible / Groq / Gemini)",
+            accent: nil
+        )
+        apiGearBtn.onClick = { [weak self] in self?.handleOpenAPIConfig() }
+        controlView.addSubview(apiGearBtn)
 
         // Three Compact Icon-Pill Toggles (SRT · Copy · Menu Anim)
         let pillY = modelY - 40
@@ -1801,9 +2112,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             statusLbl.textColor = ACCENT_GOLD
             mStatus.title = "Preview · \(styleName)"
         } else if wxOn && watchOn {
-            statusLbl.stringValue = "Listening · \(settings.model.uppercased())"
+            let tag = settings.model == "api" ? "API" : settings.model.uppercased()
+            statusLbl.stringValue = "Listening · \(tag)"
             statusLbl.textColor = ACCENT_TEAL
-            mStatus.title = "Listening · \(settings.model.uppercased())"
+            mStatus.title = "Listening · \(tag)"
         } else if wxOn {
             statusLbl.stringValue = "Capture Active"
             statusLbl.textColor = ACCENT_TEAL
@@ -1830,10 +2142,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         autoTile.setSubtitle(watchOn ? "Watching" : "Watch Off")
         mWatch.state = watchOn ? .on : .off
 
-        let is17 = settings.model != "0.6b"
-        modelSeg.selectedSegment = is17 ? 0 : 1
-        mModel17.state = is17 ? .on : .off
-        mModel06.state = is17 ? .off : .on
+        let segIdx: Int = (settings.model == "api") ? 2 : (settings.model == "0.6b" ? 1 : 0)
+        modelSeg.selectedSegment = segIdx
+        mModel17.state = segIdx == 0 ? .on : .off
+        mModel06.state = segIdx == 1 ? .on : .off
+        mModelAPI.state = segIdx == 2 ? .on : .off
+        mModelAPI.title = "Cloud API (\(settings.api_model))"
+        apiGearBtn.accentColor = (segIdx == 2) ? ACCENT_TEAL : nil
+        apiGearBtn.needsDisplay = true
 
         srtPill.isOn = settings.srt
         mSrt.state = settings.srt ? .on : .off
@@ -2283,11 +2599,45 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc func handleModelChange(_ sender: NSSegmentedControl) {
-        setModel(sender.selectedSegment == 0 ? "1.7b" : "0.6b")
+        switch sender.selectedSegment {
+        case 0: setModel("1.7b")
+        case 1: setModel("0.6b")
+        default: handleModelAPI()
+        }
     }
 
     @objc func handleModel17() { setModel("1.7b") }
     @objc func handleModel06() { setModel("0.6b") }
+    @objc func handleModelAPI() {
+        setModel("api")
+        if loadAPIKey().isEmpty {
+            handleOpenAPIConfig()
+        }
+    }
+
+    @objc func handleOpenAPIConfig() {
+        let sheet = APIConfigPanel(settings: settings, currentKey: loadAPIKey())
+        sheet.onSave = { [weak self] provider, baseUrl, model, key, lang in
+            guard let self = self else { return }
+            self.settings.api_provider = provider
+            if !baseUrl.isEmpty { self.settings.api_base_url = baseUrl }
+            if !model.isEmpty { self.settings.api_model = model }
+            self.settings.api_language = lang
+            saveAPIKey(key)
+            if !key.isEmpty {
+                self.settings.model = "api"
+            }
+            self.saveSettings()
+            self.refreshUI()
+            notify(
+                title: "Siphon · External API Saved",
+                subtitle: "\(self.settings.api_model)",
+                body: key.isEmpty ? "API key cleared." : "Key stored securely (chmod 600)."
+            )
+        }
+        apiConfigPanel = sheet
+        sheet.show(relativeTo: window.isVisible ? window : nil)
+    }
 
     func setModel(_ key: String) {
         settings.model = key
@@ -2615,6 +2965,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func transcribeFile(_ mediaURL: URL) {
+        if settings.model == "api" {
+            transcribeWithExternalAPI(mediaURL)
+            return
+        }
+
         let modelRepo = currentModelRepo()
         let modelLabel = settings.model.uppercased()
         let withSrt = settings.srt
@@ -2733,6 +3088,344 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 body: "\(text.count) chars in \(String(format: "%.1fs", elapsed))\(rtf)\(copied)"
             )
         }
+    }
+
+    // MARK: External Cloud ASR Engine (OpenAI-Compatible & Google Gemini)
+
+    func transcribeWithExternalAPI(_ mediaURL: URL) {
+        let apiKey = loadAPIKey()
+        guard !apiKey.isEmpty else {
+            notify(title: "Siphon · API Key Missing", subtitle: "Configure External API", body: "Click the gear icon next to API to add your key.")
+            DispatchQueue.main.async { [weak self] in self?.handleOpenAPIConfig() }
+            return
+        }
+
+        let provider = settings.api_provider
+        let baseUrl = settings.api_base_url.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let modelName = settings.api_model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lang = settings.api_language.trimmingCharacters(in: .whitespacesAndNewlines)
+        let withSrt = settings.srt
+        let autoCopy = settings.auto_copy
+
+        stateLock.lock()
+        transcribingName = mediaURL.lastPathComponent
+        targetProgress = 0.12
+        stateLock.unlock()
+        defer {
+            stateLock.lock()
+            transcribingName = nil
+            targetProgress = 0.12
+            stateLock.unlock()
+        }
+
+        let dur = probeDuration(mediaURL)
+        let durHint = dur != nil ? "\(Int(dur!))s audio" : "audio"
+        notify(title: "Siphon · Cloud ASR", subtitle: String(mediaURL.lastPathComponent.prefix(45)), body: "\(modelName) · \(durHint)")
+
+        let t0 = Date()
+        let stem = mediaURL.deletingPathExtension().lastPathComponent
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("siphon_api_\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        // 1. Extract lightweight 16kHz mono 48kbps MP3 (10 min ~= 3.5 MB)
+        let mp3URL = tmpDir.appendingPathComponent("audio.mp3")
+        let ffmpeg = findExecutable("ffmpeg")
+        let (ffRc, _, ffErr) = runShell(ffmpeg, [
+            "-y", "-i", mediaURL.path,
+            "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k",
+            mp3URL.path
+        ])
+        guard ffRc == 0, FileManager.default.fileExists(atPath: mp3URL.path) else {
+            notify(title: "Siphon · Audio Error", subtitle: String(mediaURL.lastPathComponent.prefix(40)), body: String(ffErr.suffix(120)))
+            return
+        }
+
+        stateLock.lock()
+        targetProgress = 0.25
+        stateLock.unlock()
+
+        // Split into 20-minute chunks if MP3 exceeds 18 MB (~50+ min audio)
+        let mp3Size = ((try? FileManager.default.attributesOfItem(atPath: mp3URL.path)[.size]) as? NSNumber)?.int64Value ?? 0
+        var chunkFiles: [URL] = [mp3URL]
+        let chunkDurationSec: Double = 1200.0
+        if mp3Size > 18 * 1024 * 1024 {
+            let segPattern = tmpDir.appendingPathComponent("chunk_%03d.mp3").path
+            let (segRc, _, _) = runShell(ffmpeg, [
+                "-y", "-i", mp3URL.path,
+                "-f", "segment", "-segment_time", "\(Int(chunkDurationSec))",
+                "-c", "copy", segPattern
+            ])
+            if segRc == 0,
+               let parts = try? FileManager.default.contentsOfDirectory(at: tmpDir, includingPropertiesForKeys: nil)
+                .filter({ $0.lastPathComponent.hasPrefix("chunk_") && $0.pathExtension == "mp3" })
+                .sorted(by: { $0.lastPathComponent < $1.lastPathComponent }),
+               !parts.isEmpty {
+                chunkFiles = parts
+            }
+        }
+
+        var allTexts: [String] = []
+        var allSrtBlocks: [String] = []
+        var srtIndex = 1
+
+        for (idx, chunkURL) in chunkFiles.enumerated() {
+            let offsetSec = Double(idx) * chunkDurationSec
+            let result: (text: String, segments: [(Double, Double, String)], rawSRT: String?, error: String?)
+
+            if provider == "gemini" {
+                result = callGeminiASR(audioURL: chunkURL, baseUrl: baseUrl, model: modelName, apiKey: apiKey, lang: lang, wantSrt: withSrt)
+            } else {
+                result = callOpenAICompatibleASR(audioURL: chunkURL, baseUrl: baseUrl, model: modelName, apiKey: apiKey, lang: lang, wantSrt: withSrt)
+            }
+
+            if let err = result.error {
+                notify(title: "Siphon · Cloud ASR Error", subtitle: modelName, body: String(err.prefix(140)))
+                return
+            }
+
+            if !result.text.isEmpty {
+                allTexts.append(result.text)
+            }
+            if !result.segments.isEmpty {
+                for seg in result.segments {
+                    let sStr = formatSRTTime(seg.0 + offsetSec)
+                    let eStr = formatSRTTime(seg.1 + offsetSec)
+                    allSrtBlocks.append("\(srtIndex)\n\(sStr) --> \(eStr)\n\(seg.2)")
+                    srtIndex += 1
+                }
+            } else if let rawSRT = result.rawSRT, !rawSRT.isEmpty {
+                allSrtBlocks.append(rawSRT)
+            }
+
+            let frac = CGFloat(idx + 1) / CGFloat(max(1, chunkFiles.count))
+            stateLock.lock()
+            targetProgress = 0.25 + 0.70 * frac
+            stateLock.unlock()
+        }
+
+        let finalText = allTexts.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !finalText.isEmpty else {
+            notify(title: "Siphon · Empty Transcript", subtitle: modelName, body: "API returned empty text.")
+            return
+        }
+
+        try? FileManager.default.createDirectory(at: OUT_URL, withIntermediateDirectories: true)
+        let txtURL = OUT_URL.appendingPathComponent(stem + ".txt")
+        try? finalText.write(to: txtURL, atomically: true, encoding: .utf8)
+
+        if withSrt && !allSrtBlocks.isEmpty {
+            let srtURL = OUT_URL.appendingPathComponent(stem + ".srt")
+            try? allSrtBlocks.joined(separator: "\n\n").write(to: srtURL, atomically: true, encoding: .utf8)
+        }
+
+        stateLock.lock()
+        targetProgress = 1.0
+        stateLock.unlock()
+        Thread.sleep(forTimeInterval: 0.35)
+
+        let elapsed = Date().timeIntervalSince(t0)
+        if autoCopy { copyToClipboard(finalText) }
+        let rtf = (dur != nil && elapsed > 0) ? String(format: " · %.1fx", dur! / elapsed) : ""
+        let copied = autoCopy ? " · Copied" : ""
+        setStatus("Done · \(finalText.count) chars")
+        notify(
+            title: "Siphon · Ready (Cloud)",
+            subtitle: String(mediaURL.lastPathComponent.prefix(45)),
+            body: "\(finalText.count) chars in \(String(format: "%.1fs", elapsed))\(rtf)\(copied)"
+        )
+    }
+
+    private func callOpenAICompatibleASR(
+        audioURL: URL,
+        baseUrl: String,
+        model: String,
+        apiKey: String,
+        lang: String,
+        wantSrt: Bool
+    ) -> (text: String, segments: [(Double, Double, String)], rawSRT: String?, error: String?) {
+        let endpoint = baseUrl.hasSuffix("/audio/transcriptions") ? baseUrl : "\(baseUrl)/audio/transcriptions"
+        guard let url = URL(string: endpoint),
+              let audioData = try? Data(contentsOf: audioURL) else {
+            return ("", [], nil, "Invalid endpoint URL or unreadable audio.")
+        }
+
+        func sendMultipart(responseFormat: String) -> (Int, Data?, Error?) {
+            let boundary = "SiphonBoundary-\(UUID().uuidString)"
+            var body = Data()
+
+            func addField(_ name: String, _ value: String) {
+                body.append(Data("--\(boundary)\r\n".utf8))
+                body.append(Data("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".utf8))
+                body.append(Data("\(value)\r\n".utf8))
+            }
+
+            addField("model", model)
+            addField("response_format", responseFormat)
+            if !lang.isEmpty && lang.lowercased() != "auto" {
+                addField("language", lang)
+            }
+
+            body.append(Data("--\(boundary)\r\n".utf8))
+            body.append(Data("Content-Disposition: form-data; name=\"file\"; filename=\"audio.mp3\"\r\n".utf8))
+            body.append(Data("Content-Type: audio/mpeg\r\n\r\n".utf8))
+            body.append(audioData)
+            body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 300
+            req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+            req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+            req.httpBody = body
+
+            let sem = DispatchSemaphore(value: 0)
+            var outData: Data?
+            var statusCode = 0
+            var outErr: Error?
+            URLSession.shared.dataTask(with: req) { d, r, e in
+                outData = d
+                statusCode = (r as? HTTPURLResponse)?.statusCode ?? 0
+                outErr = e
+                sem.signal()
+            }.resume()
+            sem.wait()
+            return (statusCode, outData, outErr)
+        }
+
+        var (code, data, err) = sendMultipart(responseFormat: wantSrt ? "verbose_json" : "json")
+        // Some newer models (e.g. gpt-4o-transcribe) only accept response_format=json
+        if wantSrt && code == 400 {
+            (code, data, err) = sendMultipart(responseFormat: "json")
+        }
+
+        if let err = err {
+            return ("", [], nil, err.localizedDescription)
+        }
+        guard let respData = data else {
+            return ("", [], nil, "Empty API response (HTTP \(code)).")
+        }
+        if code < 200 || code >= 300 {
+            let errBody = String(data: respData, encoding: .utf8) ?? "HTTP \(code)"
+            return ("", [], nil, "HTTP \(code): \(errBody)")
+        }
+
+        if let json = (try? JSONSerialization.jsonObject(with: respData)) as? [String: Any] {
+            let text = ((json["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            var segs: [(Double, Double, String)] = []
+            if let rawSegs = json["segments"] as? [[String: Any]] {
+                for s in rawSegs {
+                    let st = (s["start"] as? NSNumber)?.doubleValue ?? 0
+                    let en = (s["end"] as? NSNumber)?.doubleValue ?? st
+                    let tx = ((s["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !tx.isEmpty { segs.append((st, en, tx)) }
+                }
+            }
+            return (text, segs, nil, nil)
+        }
+
+        let plain = (String(data: respData, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return (plain, [], nil, nil)
+    }
+
+    private func callGeminiASR(
+        audioURL: URL,
+        baseUrl: String,
+        model: String,
+        apiKey: String,
+        lang: String,
+        wantSrt: Bool
+    ) -> (text: String, segments: [(Double, Double, String)], rawSRT: String?, error: String?) {
+        let cleanModel = model.hasPrefix("models/") ? String(model.dropFirst("models/".count)) : model
+        let endpoint = "\(baseUrl)/v1beta/models/\(cleanModel):generateContent"
+        guard let url = URL(string: endpoint),
+              let audioData = try? Data(contentsOf: audioURL) else {
+            return ("", [], nil, "Invalid Gemini URL or unreadable audio.")
+        }
+
+        let langHint = (!lang.isEmpty && lang.lowercased() != "auto") ? " Primary language: \(lang)." : ""
+        let prompt: String
+        if wantSrt {
+            prompt = "Transcribe this audio accurately in its original spoken language with proper punctuation.\(langHint) Output ONLY valid SRT subtitle format (index, HH:MM:SS,mmm --> HH:MM:SS,mmm, text). Do not add markdown fences or commentary."
+        } else {
+            prompt = "Transcribe this audio accurately in its original spoken language with clean punctuation and paragraph breaks.\(langHint) Output ONLY the transcript text with no commentary."
+        }
+
+        let bodyObj: [String: Any] = [
+            "contents": [
+                [
+                    "parts": [
+                        ["text": prompt],
+                        [
+                            "inline_data": [
+                                "mime_type": "audio/mpeg",
+                                "data": audioData.base64EncodedString()
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+
+        guard let reqBody = try? JSONSerialization.data(withJSONObject: bodyObj) else {
+            return ("", [], nil, "Failed to serialize Gemini payload.")
+        }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 300
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
+        req.httpBody = reqBody
+
+        let sem = DispatchSemaphore(value: 0)
+        var respData: Data?
+        var statusCode = 0
+        var respErr: Error?
+        URLSession.shared.dataTask(with: req) { d, r, e in
+            respData = d
+            statusCode = (r as? HTTPURLResponse)?.statusCode ?? 0
+            respErr = e
+            sem.signal()
+        }.resume()
+        sem.wait()
+
+        if let err = respErr {
+            return ("", [], nil, err.localizedDescription)
+        }
+        guard let data = respData else {
+            return ("", [], nil, "Empty Gemini response (HTTP \(statusCode)).")
+        }
+        if statusCode < 200 || statusCode >= 300 {
+            let errBody = String(data: data, encoding: .utf8) ?? "HTTP \(statusCode)"
+            return ("", [], nil, "HTTP \(statusCode): \(errBody)")
+        }
+
+        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let candidates = json["candidates"] as? [[String: Any]],
+              let content = candidates.first?["content"] as? [String: Any],
+              let parts = content["parts"] as? [[String: Any]] else {
+            return ("", [], nil, "Unexpected Gemini response format.")
+        }
+
+        var rawOut = parts.compactMap { $0["text"] as? String }.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        if rawOut.hasPrefix("```") {
+            let lines = rawOut.components(separatedBy: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("```") }
+            rawOut = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        if wantSrt && rawOut.contains("-->") {
+            // Also derive clean plain text for .txt from SRT blocks
+            let plainLines = rawOut.components(separatedBy: "\n").filter { line in
+                let t = line.trimmingCharacters(in: .whitespaces)
+                if t.isEmpty { return false }
+                if Int(t) != nil { return false }
+                if t.contains("-->") { return false }
+                return true
+            }
+            return (plainLines.joined(separator: "\n"), [], rawOut, nil)
+        }
+        return (rawOut, [], nil, nil)
     }
 }
 
