@@ -347,7 +347,7 @@ def fetch_xiaohongshu_playwright(url: str, out_dir: Path) -> dict[str, Any]:
     }
 
 
-def fetch_ytdlp(url: str, platform: str, out_dir: Path, mode: str) -> dict[str, Any]:
+def fetch_ytdlp(url: str, platform: str, out_dir: Path, mode: str, preferred_lang: str = "en") -> dict[str, Any]:
     ytdlp = find_bin("yt-dlp")
     ffmpeg = find_bin("ffmpeg")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -370,15 +370,36 @@ def fetch_ytdlp(url: str, platform: str, out_dir: Path, mode: str) -> dict[str, 
         "--print", "before_dl:META_AUTHOR:%(uploader)s",
         "--print", "before_dl:META_DURATION:%(duration)s",
     ]
+
+    lang_code = preferred_lang.strip().lower()
+    use_lang_filter = lang_code in ("en", "zh")
+    if platform == "youtube" and use_lang_filter:
+        cmd += ["--extractor-args", f"youtube:lang={lang_code}"]
+
     if mode == "audio":
-        cmd += ["-f", "bestaudio[ext=m4a]/bestaudio/best", "-x", "--audio-format", "m4a"]
+        if use_lang_filter:
+            fmt = f"ba[language^={lang_code}][ext=m4a]/ba[language^={lang_code}]/bestaudio[ext=m4a]/bestaudio/best"
+        else:
+            fmt = "bestaudio[ext=m4a]/bestaudio/best"
+        cmd += ["-f", fmt, "-x", "--audio-format", "m4a"]
     else:
-        cmd += [
-            "-f",
-            "bv*[height<=1080][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/bv*[height<=1080]+ba/b",
-            "--merge-output-format",
-            "mp4",
-        ]
+        if use_lang_filter:
+            fmt = (
+                f"bv*[height<=1080][vcodec^=avc1][ext=mp4]+ba[language^={lang_code}][ext=m4a]/"
+                f"bv*[height<=1080][vcodec^=avc1][ext=mp4]+ba[language^={lang_code}]/"
+                f"bv*[height<=1080][ext=mp4]+ba[language^={lang_code}][ext=m4a]/"
+                f"bv*[height<=1080][ext=mp4]+ba[language^={lang_code}]/"
+                "bv*[height<=1080][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/"
+                "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/"
+                "b[height<=1080][ext=mp4]/bv*[height<=1080]+ba/b"
+            )
+        else:
+            fmt = (
+                "bv*[height<=1080][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/"
+                "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/"
+                "b[height<=1080][ext=mp4]/bv*[height<=1080]+ba/b"
+            )
+        cmd += ["-f", fmt, "--merge-output-format", "mp4"]
     cmd.append(url)
 
     pct_re = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
@@ -443,6 +464,7 @@ def main() -> None:
     parser.add_argument("input", help="URL or raw share text containing a URL")
     parser.add_argument("--out", type=Path, required=True, help="Destination folder for downloaded media")
     parser.add_argument("--mode", choices=["video", "audio"], default="video", help="Download full video or fast audio")
+    parser.add_argument("--lang", choices=["en", "zh", "original"], default="en", help="Preferred audio track for multi-audio videos")
     args = parser.parse_args()
 
     url = extract_url(args.input)
@@ -456,11 +478,11 @@ def main() -> None:
             res = fetch_douyin(url, args.out, args.mode)
         elif platform == "xiaohongshu":
             try:
-                res = fetch_ytdlp(url, platform, args.out, args.mode)
+                res = fetch_ytdlp(url, platform, args.out, args.mode, args.lang)
             except Exception:
                 res = fetch_xiaohongshu_playwright(url, args.out)
         else:
-            res = fetch_ytdlp(url, platform, args.out, args.mode)
+            res = fetch_ytdlp(url, platform, args.out, args.mode, args.lang)
         emit("RESULT", res)
     except Exception as exc:
         emit("RESULT", {"ok": False, "platform": platform, "error": str(exc)})

@@ -85,7 +85,8 @@ struct AppSettings: Codable {
     var api_provider: String = "openai" // "openai" (OpenAI-compatible) or "gemini"
     var api_base_url: String = "https://api.openai.com/v1"
     var api_model: String = "gpt-4o-mini-transcribe"
-    var api_language: String = "zh"
+    var api_language: String = "auto"
+    var preferred_lang: String = "en" // "en" (Prefer English), "zh" (Prefer Chinese), "original"
 
     init() {}
     init(from decoder: Decoder) throws {
@@ -101,7 +102,9 @@ struct AppSettings: Codable {
         api_base_url = decodedBase.isEmpty ? "https://api.openai.com/v1" : decodedBase
         let decodedModel = (try? c.decode(String.self, forKey: .api_model)) ?? ""
         api_model = decodedModel.isEmpty ? "gpt-4o-mini-transcribe" : decodedModel
-        api_language = (try? c.decode(String.self, forKey: .api_language)) ?? "zh"
+        api_language = (try? c.decode(String.self, forKey: .api_language)) ?? "auto"
+        let decodedPref = (try? c.decode(String.self, forKey: .preferred_lang)) ?? ""
+        preferred_lang = ["en", "zh", "original"].contains(decodedPref) ? decodedPref : "en"
     }
 }
 
@@ -1013,6 +1016,11 @@ class CompactPillButton: NSControl {
 
     required init?(coder: NSCoder) { fatalError() }
 
+    func updateTitle(_ text: String) {
+        label.stringValue = text
+        needsDisplay = true
+    }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let ta = trackingArea { removeTrackingArea(ta) }
@@ -1518,6 +1526,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var mModel17: NSMenuItem!
     var mModel06: NSMenuItem!
     var mModelAPI: NSMenuItem!
+    var mLangEN: NSMenuItem!
+    var mLangZH: NSMenuItem!
+    var mLangOrig: NSMenuItem!
     var mAnimWave: NSMenuItem!
     var mAnimDot: NSMenuItem!
     var mSrt: NSMenuItem!
@@ -1543,6 +1554,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // Universal Link Paste UI (Phase 2: Douyin · XHS · Bilibili · YouTube)
     var linkTextField: NSTextField!
+    var linkLangBtn: CompactPillButton!
     var linkStatusLbl: NSTextField!
     var linkProgressFill: NSView!
     var linkProgressTrack: NSView!
@@ -1810,6 +1822,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         animSub.addItem(makeMenuItem("Preview (5s)", #selector(handlePreviewAnim)))
         animParent.submenu = animSub
 
+        let langParent = NSMenuItem(title: "Preferred Audio Track", action: nil, keyEquivalent: "")
+        let langSub = NSMenu()
+        mLangEN = makeMenuItem("Prefer English (Default)", #selector(handleLangEN))
+        mLangZH = makeMenuItem("Prefer Chinese", #selector(handleLangZH))
+        mLangOrig = makeMenuItem("Original Audio", #selector(handleLangOrig))
+        langSub.addItem(mLangEN)
+        langSub.addItem(mLangZH)
+        langSub.addItem(mLangOrig)
+        langParent.submenu = langSub
+
         mSrt = makeMenuItem("SRT / VTT Subtitles", #selector(handleMenuSrtToggle))
         mCopy = makeMenuItem("Auto-Copy Clipboard", #selector(handleMenuCopyToggle))
 
@@ -1823,6 +1845,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu.addItem(mWatch)
         menu.addItem(NSMenuItem.separator())
         menu.addItem(modelParent)
+        menu.addItem(langParent)
         menu.addItem(animParent)
         menu.addItem(mSrt)
         menu.addItem(mCopy)
@@ -2013,11 +2036,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         linkView.isHidden = true
         vib.addSubview(linkView)
 
-        let linkHint = NSTextField(labelWithString: "Douyin · Xiaohongshu · Bilibili · YouTube")
+        let linkHint = NSTextField(labelWithString: "Douyin · XHS · Bili · YT")
         linkHint.font = NSFont.systemFont(ofSize: 11, weight: .medium)
         linkHint.textColor = .secondaryLabelColor
-        linkHint.frame = NSRect(x: 18, y: contentH - 20, width: w - 122, height: 15)
+        linkHint.frame = NSRect(x: 18, y: contentH - 20, width: 152, height: 15)
         linkView.addSubview(linkHint)
+
+        linkLangBtn = CompactPillButton(
+            frame: NSRect(x: w - 166, y: contentH - 23, width: 52, height: 22),
+            symbol: "globe",
+            title: "EN",
+            tooltip: "Preferred audio track for multi-language videos (Click to cycle: EN / ZH / Orig)",
+            accent: ACCENT_GOLD
+        )
+        linkLangBtn.onClick = { [weak self] in self?.cyclePreferredLang() }
+        linkView.addSubview(linkLangBtn)
 
         let pasteBtn = CompactPillButton(
             frame: NSRect(x: w - 110, y: contentH - 23, width: 48, height: 22),
@@ -2325,6 +2358,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         mAnimWave.state = isWave ? .on : .off
         mAnimDot.state = isWave ? .off : .on
 
+        let pref = settings.preferred_lang
+        let langBadge = pref == "zh" ? "ZH" : (pref == "original" ? "Orig" : "EN")
+        linkLangBtn.updateTitle(langBadge)
+        mLangEN.state = pref == "en" ? .on : .off
+        mLangZH.state = pref == "zh" ? .on : .off
+        mLangOrig.state = pref == "original" ? .on : .off
+
         folderRow.setPath(settings.download_dir)
 
         let feedCount = capturedVideos.count
@@ -2367,6 +2407,26 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     // MARK: Universal Link Paste (Douyin · Xiaohongshu · Bilibili · YouTube)
+
+    @objc func handleLangEN() { setPreferredLang("en") }
+    @objc func handleLangZH() { setPreferredLang("zh") }
+    @objc func handleLangOrig() { setPreferredLang("original") }
+
+    func cyclePreferredLang() {
+        let next: String
+        switch settings.preferred_lang {
+        case "en": next = "zh"
+        case "zh": next = "original"
+        default: next = "en"
+        }
+        setPreferredLang(next)
+    }
+
+    func setPreferredLang(_ lang: String) {
+        settings.preferred_lang = lang
+        saveSettings()
+        refreshUI()
+    }
 
     @objc func handlePasteIntoLink() {
         if let str = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines), !str.isEmpty {
@@ -2460,11 +2520,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let pythonBin = FileManager.default.isExecutableFile(atPath: VENV_PYTHON) ? VENV_PYTHON : "/usr/bin/python3"
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: pythonBin)
+            let prefLang = self.settings.preferred_lang
             proc.arguments = [
                 scriptURL.path,
                 rawText,
                 "--out", videosDir.path,
-                "--mode", andTranscribe ? "audio" : "video"
+                "--mode", andTranscribe ? "audio" : "video",
+                "--lang", prefLang
             ]
             var env = ProcessInfo.processInfo.environment
             env["PATH"] = ENV_PATH
