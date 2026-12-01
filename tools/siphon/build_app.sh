@@ -63,6 +63,7 @@ PLIST
 
 plutil -lint "$APP/Contents/Info.plist"
 cp "$SCRIPT_DIR/assets/SiphonIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+cp "$SCRIPT_DIR/config/siphon_feed_hook.js" "$APP/Contents/Resources/siphon_feed_hook.js"
 
 swiftc -swift-version 5 -O \
   -framework Cocoa \

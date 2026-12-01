@@ -23,7 +23,13 @@ let SETTINGS_URL = ROOT_URL.appendingPathComponent("settings.json")
 let ASR_BIN = ROOT_URL.appendingPathComponent(".venv/bin/mlx-qwen3-asr").path
 let WX_DIR = ROOT_URL.appendingPathComponent("tools/wx_channels_download").path
 let WX_BIN = ROOT_URL.appendingPathComponent("tools/wx_channels_download/wx_video_download").path
+let WX_CONFIG = ROOT_URL.appendingPathComponent("tools/wx_channels_download/config.yaml").path
+let WX_GLOBAL_JS = ROOT_URL.appendingPathComponent("tools/wx_channels_download/global.js").path
 let WX_LOG = LOGS_URL.appendingPathComponent("wx_channels.log").path
+
+let WX_API_PORT: UInt16 = 2022
+let WX_PROXY_PORT: UInt16 = 2023
+let FEED_HOOK_PORT: UInt16 = 2024
 
 let ENV_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 let MEDIA_EXTS: Set<String> = ["mp4", "m4a", "mov", "mkv", "webm", "mp3", "wav", "aac", "flv"]
@@ -31,11 +37,50 @@ let MEDIA_EXTS: Set<String> = ["mp4", "m4a", "mov", "mkv", "webm", "mp3", "wav",
 let ACCENT_TEAL = NSColor(calibratedRed: 0.11, green: 0.78, blue: 0.76, alpha: 1.0)
 let ACCENT_GOLD = NSColor(calibratedRed: 0.96, green: 0.74, blue: 0.30, alpha: 1.0)
 
+func defaultDownloadDirPath() -> String {
+    if let envDir = ProcessInfo.processInfo.environment["SIPHON_DOWNLOAD_DIR"], !envDir.isEmpty {
+        return (envDir as NSString).expandingTildeInPath
+    }
+    return FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Downloads")
+        .appendingPathComponent("Siphon")
+        .path
+}
+
+func abbreviatePath(_ path: String) -> String {
+    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    if path == home { return "~" }
+    if path.hasPrefix(home + "/") {
+        return "~" + path.dropFirst(home.count)
+    }
+    return path
+}
+
+func formatDuration(_ sec: Int) -> String {
+    guard sec > 0 else { return "" }
+    let m = sec / 60
+    let s = sec % 60
+    if m >= 60 {
+        return String(format: "%d:%02d:%02d", m / 60, m % 60, s)
+    }
+    return String(format: "%d:%02d", m, s)
+}
+
+func formatBytes(_ bytes: Int64) -> String {
+    guard bytes > 0 else { return "" }
+    let mb = Double(bytes) / (1024.0 * 1024.0)
+    if mb >= 1024.0 {
+        return String(format: "%.1f GB", mb / 1024.0)
+    }
+    return String(format: "%.1f MB", mb)
+}
+
 struct AppSettings: Codable {
     var model: String = "1.7b"
     var srt: Bool = true
     var auto_copy: Bool = true
     var menu_anim_style: String = "wave" // "wave" or "dot"
+    var download_dir: String = defaultDownloadDirPath()
 
     init() {}
     init(from decoder: Decoder) throws {
@@ -44,6 +89,281 @@ struct AppSettings: Codable {
         srt = (try? c.decode(Bool.self, forKey: .srt)) ?? true
         auto_copy = (try? c.decode(Bool.self, forKey: .auto_copy)) ?? true
         menu_anim_style = (try? c.decode(String.self, forKey: .menu_anim_style)) ?? "wave"
+        let decodedDir = (try? c.decode(String.self, forKey: .download_dir)) ?? ""
+        download_dir = decodedDir.isEmpty ? defaultDownloadDirPath() : (decodedDir as NSString).expandingTildeInPath
+    }
+}
+
+// MARK: - Captured WeChat Channels Feed Model & Localhost Receiver
+
+enum VideoDownloadState: Equatable {
+    case idle
+    case starting
+    case downloading(progress: Int)
+    case transcribing
+    case saved(path: String)
+    case transcribed(path: String)
+    case failed(message: String)
+}
+
+struct CapturedVideo {
+    let id: String
+    let title: String
+    let author: String
+    let durationSec: Int
+    let fileSize: Int64
+    let width: Int
+    let height: Int
+    let capturedAt: Date
+    let rawFeedJSON: Data
+    var state: VideoDownloadState = .idle
+    var taskId: Int? = nil
+
+    var metaSummary: String {
+        var parts: [String] = []
+        if !author.isEmpty { parts.append(author) }
+        let dur = formatDuration(durationSec)
+        if !dur.isEmpty { parts.append(dur) }
+        let sz = formatBytes(fileSize)
+        if !sz.isEmpty { parts.append(sz) }
+        let minDim = min(width, height)
+        if minDim > 0 { parts.append("\(minDim)p") }
+        return parts.isEmpty ? "WeChat Channels Video" : parts.joined(separator: " · ")
+    }
+
+    static func parse(from data: Data) -> CapturedVideo? {
+        guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+        let feed: [String: Any]
+        if let inner = obj["object"] as? [String: Any], inner["objectDesc"] != nil {
+            feed = inner
+        } else {
+            feed = obj
+        }
+
+        let idVal: String
+        if let s = feed["id"] as? String, !s.isEmpty {
+            idVal = s
+        } else if let n = feed["id"] as? NSNumber {
+            idVal = n.stringValue
+        } else if let s = feed["objectId"] as? String, !s.isEmpty {
+            idVal = s
+        } else {
+            return nil
+        }
+
+        let descDict = feed["objectDesc"] as? [String: Any] ?? [:]
+        let mediaArr = descDict["media"] as? [[String: Any]] ?? []
+        let firstMedia = mediaArr.first ?? [:]
+
+        // Extract human-readable title
+        var rawTitle = (descDict["description"] as? String)
+            ?? (feed["description"] as? String)
+            ?? ((descDict["flowCardDesc"] as? [String: Any])?["description"] as? String)
+            ?? ((descDict["finderNewlifeDesc"] as? [String: Any])?["richTextTitle"] as? String)
+            ?? ""
+        rawTitle = rawTitle
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let contact = feed["contact"] as? [String: Any]
+            ?? feed["anchorContact"] as? [String: Any]
+            ?? [:]
+        let author = ((contact["nickname"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if rawTitle.isEmpty {
+            rawTitle = author.isEmpty ? "WeChat Video \(idVal.suffix(6))" : "\(author) · Video"
+        }
+
+        func intVal(_ any: Any?) -> Int {
+            if let i = any as? Int { return i }
+            if let n = any as? NSNumber { return n.intValue }
+            if let s = any as? String, let i = Int(s) { return i }
+            return 0
+        }
+        func int64Val(_ any: Any?) -> Int64 {
+            if let i = any as? Int64 { return i }
+            if let n = any as? NSNumber { return n.int64Value }
+            if let s = any as? String, let i = Int64(s) { return i }
+            return 0
+        }
+
+        let dur = intVal(firstMedia["videoPlayLen"])
+        let fsize = int64Val(firstMedia["fileSize"])
+        let w = intVal(firstMedia["width"])
+        let h = intVal(firstMedia["height"])
+
+        let normalizedData = (try? JSONSerialization.data(withJSONObject: feed)) ?? data
+
+        return CapturedVideo(
+            id: idVal,
+            title: rawTitle,
+            author: author,
+            durationSec: dur,
+            fileSize: fsize,
+            width: w,
+            height: h,
+            capturedAt: Date(),
+            rawFeedJSON: normalizedData
+        )
+    }
+}
+
+/// Minimal localhost-only (127.0.0.1) HTTP server that receives passive feed events
+/// from wx_channels_download's global.js hook. Never listens on external interfaces.
+class FeedCaptureServer {
+    private let port: UInt16
+    private let queue = DispatchQueue(label: "local.toolbox.siphon.feedserver", qos: .utility)
+    private var serverFD: Int32 = -1
+    private var running = false
+    var onFeedReceived: ((CapturedVideo) -> Void)?
+
+    init(port: UInt16 = FEED_HOOK_PORT) {
+        self.port = port
+    }
+
+    func start() {
+        queue.async { [weak self] in
+            self?.runLoop()
+        }
+    }
+
+    func stop() {
+        running = false
+        if serverFD >= 0 {
+            close(serverFD)
+            serverFD = -1
+        }
+    }
+
+    private func runLoop() {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return }
+
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0, listen(fd, 16) == 0 else {
+            close(fd)
+            return
+        }
+
+        serverFD = fd
+        running = true
+
+        while running {
+            var clientAddr = sockaddr_in()
+            var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let clientFD = withUnsafeMutablePointer(to: &clientAddr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    accept(fd, $0, &clientLen)
+                }
+            }
+            if clientFD < 0 {
+                if !running { break }
+                continue
+            }
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                self?.handleClient(clientFD)
+            }
+        }
+    }
+
+    private func handleClient(_ fd: Int32) {
+        defer { close(fd) }
+        var timeout = timeval(tv_sec: 3, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+
+        var buffer = Data()
+        var chunk = [UInt8](repeating: 0, count: 16384)
+        var headerEndIndex: Int? = nil
+        var contentLength: Int = 0
+        let maxBytes = 2 * 1024 * 1024 // 2 MB guard
+        let sep = Data([13, 10, 13, 10]) // \r\n\r\n
+
+        while buffer.count < maxBytes {
+            let n = recv(fd, &chunk, chunk.count, 0)
+            if n <= 0 { break }
+            buffer.append(chunk, count: n)
+
+            if headerEndIndex == nil, let range = buffer.range(of: sep) {
+                headerEndIndex = range.upperBound
+                if let headerStr = String(data: buffer.subdata(in: 0..<range.lowerBound), encoding: .utf8) {
+                    for line in headerStr.components(separatedBy: "\r\n") {
+                        let lower = line.lowercased()
+                        if lower.hasPrefix("content-length:") {
+                            let val = line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)
+                            contentLength = Int(val) ?? 0
+                        }
+                    }
+                }
+            }
+            if let hEnd = headerEndIndex, buffer.count >= hEnd + contentLength {
+                break
+            }
+        }
+
+        guard let hEnd = headerEndIndex,
+              let headerStr = String(data: buffer.subdata(in: 0..<hEnd), encoding: .utf8) else {
+            return
+        }
+        let firstLine = headerStr.components(separatedBy: "\r\n").first ?? ""
+        let parts = firstLine.components(separatedBy: " ")
+        let method = parts.count > 0 ? parts[0].uppercased() : ""
+        let path = parts.count > 1 ? parts[1] : ""
+
+        let corsHeaders =
+            "Access-Control-Allow-Origin: *\r\n" +
+            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" +
+            "Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With\r\n" +
+            "Access-Control-Allow-Private-Network: true\r\n"
+
+        if method == "OPTIONS" {
+            let resp = "HTTP/1.1 204 No Content\r\n\(corsHeaders)Content-Length: 0\r\nConnection: close\r\n\r\n"
+            sendAll(fd, Data(resp.utf8))
+            return
+        }
+
+        if method == "POST" && path.hasPrefix("/api/feed") {
+            let bodyEnd = min(buffer.count, hEnd + contentLength)
+            let bodyData = bodyEnd > hEnd ? buffer.subdata(in: hEnd..<bodyEnd) : Data()
+            if let video = CapturedVideo.parse(from: bodyData) {
+                onFeedReceived?(video)
+            }
+            let jsonBody = #"{"code":0,"msg":"ok","data":{"ok":true}}"#
+            let bodyBytes = Data(jsonBody.utf8)
+            let resp = "HTTP/1.1 200 OK\r\n\(corsHeaders)Content-Type: application/json\r\nContent-Length: \(bodyBytes.count)\r\nConnection: close\r\n\r\n"
+            sendAll(fd, Data(resp.utf8))
+            sendAll(fd, bodyBytes)
+            return
+        }
+
+        let jsonBody = #"{"code":0,"msg":"ok","data":{"app":"Siphon"}}"#
+        let bodyBytes = Data(jsonBody.utf8)
+        let resp = "HTTP/1.1 200 OK\r\n\(corsHeaders)Content-Type: application/json\r\nContent-Length: \(bodyBytes.count)\r\nConnection: close\r\n\r\n"
+        sendAll(fd, Data(resp.utf8))
+        sendAll(fd, bodyBytes)
+    }
+
+    private func sendAll(_ fd: Int32, _ data: Data) {
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var sent = 0
+            while sent < data.count {
+                let n = send(fd, base.advanced(by: sent), data.count - sent, 0)
+                if n <= 0 { break }
+                sent += n
+            }
+        }
     }
 }
 
@@ -606,6 +926,280 @@ class PowerPillButton: NSControl {
     }
 }
 
+class CompactPillButton: NSControl {
+    private let iconView = NSImageView()
+    private let label = NSTextField(labelWithString: "")
+    private var isHovered = false
+    private var isPressed = false
+    private var trackingArea: NSTrackingArea?
+
+    var accentColor: NSColor?
+    var onClick: (() -> Void)?
+
+    init(frame: NSRect, symbol: String?, title: String, tooltip: String, accent: NSColor? = nil) {
+        self.accentColor = accent
+        super.init(frame: frame)
+        self.toolTip = tooltip
+        wantsLayer = true
+        layer?.cornerRadius = 7
+
+        var textX: CGFloat = 7
+        if let sym = symbol {
+            iconView.frame = NSRect(x: 6, y: (frame.height - 12) / 2, width: 12, height: 12)
+            iconView.image = sfImage(sym, pointSize: 10.5, weight: .semibold)
+            iconView.imageScaling = .scaleProportionallyDown
+            iconView.contentTintColor = accent ?? .secondaryLabelColor
+            addSubview(iconView)
+            textX = 20
+        }
+
+        label.stringValue = title
+        label.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+        label.alignment = symbol == nil ? .center : .left
+        label.textColor = accent != nil ? .labelColor : .secondaryLabelColor
+        label.frame = NSRect(x: symbol == nil ? 4 : textX, y: (frame.height - 14) / 2, width: frame.width - (symbol == nil ? 8 : textX + 4), height: 14)
+        addSubview(label)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let ta = trackingArea { removeTrackingArea(ta) }
+        trackingArea = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self, userInfo: nil)
+        addTrackingArea(trackingArea!)
+    }
+
+    override func mouseEntered(with event: NSEvent) { isHovered = true; needsDisplay = true }
+    override func mouseExited(with event: NSEvent) { isHovered = false; isPressed = false; needsDisplay = true }
+    override func mouseDown(with event: NSEvent) { isPressed = true; needsDisplay = true }
+    override func mouseUp(with event: NSEvent) {
+        let inside = bounds.contains(convert(event.locationInWindow, from: nil))
+        isPressed = false
+        needsDisplay = true
+        if inside { onClick?() }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 7, yRadius: 7)
+        if let accent = accentColor {
+            accent.withAlphaComponent(isPressed ? 0.30 : (isHovered ? 0.24 : 0.16)).setFill()
+            path.fill()
+            accent.withAlphaComponent(0.38).setStroke()
+        } else {
+            NSColor.labelColor.withAlphaComponent(isPressed ? 0.16 : (isHovered ? 0.12 : 0.07)).setFill()
+            path.fill()
+            NSColor.labelColor.withAlphaComponent(0.10).setStroke()
+        }
+        path.lineWidth = 1.0
+        path.stroke()
+    }
+}
+
+class FolderRowView: NSView {
+    private let iconView = NSImageView()
+    private let captionLbl = NSTextField(labelWithString: "Save To")
+    private let pathBtn = NSButton(title: "", target: nil, action: nil)
+    private let changeBtn: CompactPillButton
+
+    var onOpenFolder: (() -> Void)?
+    var onChangeFolder: (() -> Void)?
+
+    override init(frame: NSRect) {
+        changeBtn = CompactPillButton(
+            frame: NSRect(x: frame.width - 74, y: (frame.height - 24) / 2, width: 64, height: 24),
+            symbol: nil,
+            title: "Change…",
+            tooltip: "Choose default download location",
+            accent: nil
+        )
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.cornerRadius = 11
+
+        iconView.frame = NSRect(x: 10, y: (frame.height - 16) / 2, width: 16, height: 16)
+        iconView.image = sfImage("folder", pointSize: 13, weight: .medium)
+        iconView.contentTintColor = ACCENT_TEAL
+        addSubview(iconView)
+
+        captionLbl.font = NSFont.systemFont(ofSize: 10, weight: .semibold)
+        captionLbl.textColor = .tertiaryLabelColor
+        captionLbl.frame = NSRect(x: 32, y: frame.height - 16, width: frame.width - 112, height: 12)
+        addSubview(captionLbl)
+
+        pathBtn.isBordered = false
+        pathBtn.alignment = .left
+        pathBtn.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        pathBtn.contentTintColor = .labelColor
+        pathBtn.lineBreakMode = .byTruncatingMiddle
+        pathBtn.frame = NSRect(x: 32, y: 6, width: frame.width - 114, height: 16)
+        pathBtn.target = self
+        pathBtn.action = #selector(handleOpenTap)
+        addSubview(pathBtn)
+
+        changeBtn.onClick = { [weak self] in self?.onChangeFolder?() }
+        addSubview(changeBtn)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func setPath(_ fullPath: String) {
+        pathBtn.title = abbreviatePath(fullPath)
+        pathBtn.toolTip = "Open \(fullPath) in Finder"
+    }
+
+    @objc private func handleOpenTap() { onOpenFolder?() }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 11, yRadius: 11)
+        NSColor.labelColor.withAlphaComponent(0.055).setFill()
+        path.fill()
+        NSColor.labelColor.withAlphaComponent(0.08).setStroke()
+        path.lineWidth = 1.0
+        path.stroke()
+    }
+}
+
+class FlippedDocumentView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+class CapturedVideoCardView: NSView {
+    private var progressFraction: CGFloat? = nil
+
+    init(
+        frame: NSRect,
+        video: CapturedVideo,
+        onSave: @escaping () -> Void,
+        onTranscribe: @escaping () -> Void,
+        onReveal: @escaping (String) -> Void,
+        onTranscribeLocal: @escaping (String) -> Void
+    ) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.cornerRadius = 11
+
+        let titleLbl = NSTextField(labelWithString: video.title)
+        titleLbl.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        titleLbl.textColor = .labelColor
+        titleLbl.lineBreakMode = .byTruncatingTail
+        titleLbl.toolTip = video.title
+        titleLbl.frame = NSRect(x: 11, y: frame.height - 24, width: frame.width - 22, height: 16)
+        addSubview(titleLbl)
+
+        let metaLbl = NSTextField(labelWithString: video.metaSummary)
+        metaLbl.font = NSFont.systemFont(ofSize: 10.5, weight: .regular)
+        metaLbl.textColor = .secondaryLabelColor
+        metaLbl.lineBreakMode = .byTruncatingTail
+        metaLbl.frame = NSRect(x: 11, y: frame.height - 40, width: frame.width - 22, height: 14)
+        addSubview(metaLbl)
+
+        let btnY: CGFloat = 7
+        let btnH: CGFloat = 22
+
+        switch video.state {
+        case .idle, .failed:
+            if case .failed(let msg) = video.state {
+                metaLbl.stringValue = "Failed · \(msg)"
+                metaLbl.textColor = .systemRed
+            }
+            let saveBtn = CompactPillButton(
+                frame: NSRect(x: 11, y: btnY, width: 72, height: btnH),
+                symbol: "arrow.down.circle",
+                title: "Save",
+                tooltip: "Download video only to your Downloads folder",
+                accent: ACCENT_TEAL
+            )
+            saveBtn.onClick = onSave
+            addSubview(saveBtn)
+
+            let asrBtn = CompactPillButton(
+                frame: NSRect(x: 89, y: btnY, width: 106, height: btnH),
+                symbol: "waveform",
+                title: "Transcribe",
+                tooltip: "Download video & transcribe with local MLX",
+                accent: ACCENT_GOLD
+            )
+            asrBtn.onClick = onTranscribe
+            addSubview(asrBtn)
+
+        case .starting:
+            let lbl = NSTextField(labelWithString: "Starting download…")
+            lbl.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
+            lbl.textColor = ACCENT_TEAL
+            lbl.frame = NSRect(x: 11, y: btnY + 3, width: frame.width - 22, height: 14)
+            addSubview(lbl)
+            progressFraction = 0.08
+
+        case .downloading(let pct):
+            let clamped = max(0, min(100, pct))
+            let lbl = NSTextField(labelWithString: "Downloading · \(clamped)%")
+            lbl.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+            lbl.textColor = ACCENT_TEAL
+            lbl.frame = NSRect(x: 11, y: btnY + 3, width: frame.width - 22, height: 14)
+            addSubview(lbl)
+            progressFraction = max(0.06, CGFloat(clamped) / 100.0)
+
+        case .transcribing:
+            let lbl = NSTextField(labelWithString: "Transcribing locally with MLX…")
+            lbl.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+            lbl.textColor = ACCENT_GOLD
+            lbl.frame = NSRect(x: 11, y: btnY + 3, width: frame.width - 22, height: 14)
+            addSubview(lbl)
+
+        case .saved(let path):
+            let revealBtn = CompactPillButton(
+                frame: NSRect(x: 11, y: btnY, width: 78, height: btnH),
+                symbol: "checkmark.circle.fill",
+                title: "Saved",
+                tooltip: "Reveal saved video in Finder",
+                accent: ACCENT_TEAL
+            )
+            revealBtn.onClick = { onReveal(path) }
+            addSubview(revealBtn)
+
+            let asrBtn = CompactPillButton(
+                frame: NSRect(x: 95, y: btnY, width: 98, height: btnH),
+                symbol: "waveform",
+                title: "Transcribe",
+                tooltip: "Transcribe this saved video now",
+                accent: ACCENT_GOLD
+            )
+            asrBtn.onClick = { onTranscribeLocal(path) }
+            addSubview(asrBtn)
+
+        case .transcribed(let path):
+            let revealBtn = CompactPillButton(
+                frame: NSRect(x: 11, y: btnY, width: 120, height: btnH),
+                symbol: "checkmark.seal.fill",
+                title: "Saved & Ready",
+                tooltip: "Reveal video in Finder",
+                accent: ACCENT_TEAL
+            )
+            revealBtn.onClick = { onReveal(path) }
+            addSubview(revealBtn)
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 11, yRadius: 11)
+        NSColor.labelColor.withAlphaComponent(0.055).setFill()
+        path.fill()
+        NSColor.labelColor.withAlphaComponent(0.09).setStroke()
+        path.lineWidth = 1.0
+        path.stroke()
+
+        if let frac = progressFraction {
+            let barW = (bounds.width - 22) * min(1.0, max(0.04, frac))
+            let barRect = NSRect(x: 11, y: 2.5, width: barW, height: 2.5)
+            ACCENT_TEAL.withAlphaComponent(0.85).setFill()
+            NSBezierPath(roundedRect: barRect, xRadius: 1.25, yRadius: 1.25).fill()
+        }
+    }
+}
+
 // MARK: - AppDelegate
 
 class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
@@ -624,6 +1218,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var targetProgress: CGFloat = 0.12
 
     var mShow: NSMenuItem!
+    var mFeed: NSMenuItem!
     var mStatus: NSMenuItem!
     var mMaster: NSMenuItem!
     var mWx: NSMenuItem!
@@ -639,12 +1234,26 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var window: NSWindow!
     var statusLbl: NSTextField!
     var powerPill: PowerPillButton!
+    var tabSeg: NSSegmentedControl!
+    var controlView: NSView!
+    var feedView: NSView!
     var captureTile: GlassTileButton!
     var autoTile: GlassTileButton!
     var modelSeg: NSSegmentedControl!
     var srtPill: IconPillToggle!
     var copyPill: IconPillToggle!
     var animPill: IconPillToggle!
+    var folderRow: FolderRowView!
+
+    // Captured Feed UI
+    var feedHeaderLbl: NSTextField!
+    var feedScroll: NSScrollView!
+    var feedDocView: FlippedDocumentView!
+    var feedEmptyLbl: NSTextField!
+    var capturedVideos: [CapturedVideo] = []
+    var activeDownloadOnlyCount: Int = 0
+    var skipAutoTranscribePaths: Set<String> = []
+    let feedServer = FeedCaptureServer(port: FEED_HOOK_PORT)
 
     // Background runtime state
     let stateLock = NSLock()
@@ -658,6 +1267,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var watchTimer: DispatchSourceTimer?
     let workerQueue = DispatchQueue(label: "local.chinesesocial.siphon.worker", qos: .userInitiated)
     let wxQueue = DispatchQueue(label: "local.chinesesocial.siphon.wx", qos: .userInitiated)
+    let downloadQueue = DispatchQueue(label: "local.toolbox.siphon.download", qos: .userInitiated)
 
     // MARK: Lifecycle
 
@@ -668,7 +1278,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         try? fm.createDirectory(at: LOGS_URL, withIntermediateDirectories: true)
 
         loadSettings()
+        try? fm.createDirectory(at: downloadDirURL(), withIntermediateDirectories: true)
+        saveSettings() // Persist default download_dir on first launch
+        syncWxConfigAndHook()
         seedSeenFiles()
+
+        feedServer.onFeedReceived = { [weak self] video in
+            DispatchQueue.main.async {
+                self?.ingestCapturedVideo(video)
+            }
+        }
+        feedServer.start()
+
         buildStatusBar()
         buildWindow()
 
@@ -686,6 +1307,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        feedServer.stop()
         stopAnimTimer()
         stopWatcher()
         if isWxRunning() || isProxyOn2023() {
@@ -699,12 +1321,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return false
     }
 
-    // MARK: Settings
+    // MARK: Settings & wx_channels_download Sync
+
+    func downloadDirURL() -> URL {
+        let raw = settings.download_dir.isEmpty ? defaultDownloadDirPath() : settings.download_dir
+        return URL(fileURLWithPath: (raw as NSString).expandingTildeInPath)
+    }
 
     func loadSettings() {
         if let data = try? Data(contentsOf: SETTINGS_URL),
            let decoded = try? JSONDecoder().decode(AppSettings.self, from: data) {
             settings = decoded
+        }
+        if settings.download_dir.isEmpty {
+            settings.download_dir = defaultDownloadDirPath()
         }
     }
 
@@ -716,16 +1346,69 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    /// Keeps ~/Siphon/tools/wx_channels_download/global.js and config.yaml synced
+    /// with the app's passive feed hook and user-chosen download folder.
+    func syncWxConfigAndHook() {
+        let fm = FileManager.default
+        let wxDirURL = URL(fileURLWithPath: WX_DIR)
+        guard fm.fileExists(atPath: wxDirURL.path) else { return }
+
+        // 1. Install/update passive feed hook script (global.js)
+        if let bundledHook = Bundle.main.url(forResource: "siphon_feed_hook", withExtension: "js"),
+           let hookData = try? Data(contentsOf: bundledHook) {
+            try? hookData.write(to: URL(fileURLWithPath: WX_GLOBAL_JS))
+        }
+
+        // 2. Sync download.dir & inject.globalScript in config.yaml
+        let dlPath = downloadDirURL().path
+        try? fm.createDirectory(atPath: dlPath, withIntermediateDirectories: true)
+
+        guard var yaml = try? String(contentsOfFile: WX_CONFIG, encoding: .utf8) else { return }
+        let escapedDir = dlPath.replacingOccurrences(of: "\"", with: "\\\"")
+
+        // Update download.dir line inside download: block
+        var lines = yaml.components(separatedBy: "\n")
+        var inDownloadBlock = false
+        var updatedDir = false
+        var hasDefaultAction = false
+        for i in 0..<lines.count {
+            let trimmed = lines[i].trimmingCharacters(in: .whitespaces)
+            if !lines[i].hasPrefix(" ") && !lines[i].hasPrefix("\t") && !trimmed.isEmpty && !trimmed.hasPrefix("#") {
+                inDownloadBlock = (trimmed == "download:")
+            } else if inDownloadBlock {
+                if trimmed.hasPrefix("dir:") {
+                    lines[i] = "  dir: \"\(escapedDir)\""
+                    updatedDir = true
+                } else if trimmed.hasPrefix("defaultActionWhenExisting:") {
+                    hasDefaultAction = true
+                }
+            }
+        }
+        if updatedDir && !hasDefaultAction {
+            if let idx = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces).hasPrefix("dir:") }) {
+                lines.insert("  defaultActionWhenExisting: \"duplicate\"", at: idx + 1)
+            }
+        }
+        yaml = lines.joined(separator: "\n")
+
+        if !yaml.contains("globalScript:") {
+            if !yaml.hasSuffix("\n") { yaml += "\n" }
+            yaml += "\ninject:\n  globalScript: \"global.js\"\n"
+        }
+
+        try? yaml.write(toFile: WX_CONFIG, atomically: true, encoding: .utf8)
+    }
+
     func currentModelRepo() -> String {
         settings.model == "0.6b" ? "Qwen/Qwen3-ASR-0.6B" : "Qwen/Qwen3-ASR-1.7B"
     }
 
     func seedSeenFiles() {
-        guard let files = try? FileManager.default.contentsOfDirectory(at: INBOX_URL, includingPropertiesForKeys: nil) else { return }
-        for f in files {
-            guard MEDIA_EXTS.contains(f.pathExtension.lowercased()) else { continue }
-            let txt = OUT_URL.appendingPathComponent(f.deletingPathExtension().lastPathComponent + ".txt")
-            if FileManager.default.fileExists(atPath: txt.path) {
+        let folders = [INBOX_URL, downloadDirURL()]
+        for folder in folders {
+            guard let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else { continue }
+            for f in files {
+                guard MEDIA_EXTS.contains(f.pathExtension.lowercased()) else { continue }
                 seenFiles.insert(f.standardizedFileURL.path)
             }
         }
@@ -751,12 +1434,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu.autoenablesItems = false
 
         mShow = makeMenuItem("Open Siphon", #selector(handleShowPanel))
+        mFeed = makeMenuItem("Captured Feed (0)", #selector(handleShowFeedTab))
         mStatus = makeMenuItem("Idle", nil)
         mStatus.isEnabled = false
 
         mMaster = makeMenuItem("Turn ON", #selector(handleMasterToggle))
         mWx = makeMenuItem("Capture (WeChat Proxy)", #selector(handleWxToggle))
-        mWatch = makeMenuItem("Auto-Transcribe Inbox", #selector(handleWatchToggle))
+        mWatch = makeMenuItem("Auto-Transcribe Downloads", #selector(handleWatchToggle))
 
         let modelParent = NSMenuItem(title: "ASR Model", action: nil, keyEquivalent: "")
         let modelSub = NSMenu()
@@ -780,6 +1464,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         mCopy = makeMenuItem("Auto-Copy Clipboard", #selector(handleMenuCopyToggle))
 
         menu.addItem(mShow)
+        menu.addItem(mFeed)
         menu.addItem(mStatus)
         menu.addItem(NSMenuItem.separator())
         menu.addItem(mMaster)
@@ -794,7 +1479,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu.addItem(makeMenuItem("Transcribe File...", #selector(handlePickFile)))
         menu.addItem(makeMenuItem("Copy Latest", #selector(handleCopyLatest)))
         menu.addItem(makeMenuItem("Transcripts Folder", #selector(handleOpenTranscripts)))
-        menu.addItem(makeMenuItem("Inbox Folder", #selector(handleOpenInbox)))
+        menu.addItem(makeMenuItem("Downloads Folder", #selector(handleOpenDownloads)))
+        menu.addItem(makeMenuItem("Change Download Folder…", #selector(handleChooseDownloadDir)))
         menu.addItem(NSMenuItem.separator())
         menu.addItem(makeMenuItem("Quit Siphon", #selector(handleQuit)))
 
@@ -807,11 +1493,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return item
     }
 
-    // MARK: Classic Translucent Mac Window (Compact, Icon-Driven)
+    // MARK: Classic Translucent Mac Window (Control Center + Captured Feed)
 
     func buildWindow() {
-        let w: CGFloat = 312
-        let h: CGFloat = 326
+        let w: CGFloat = 352
+        let h: CGFloat = 418
         let style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: w, height: h), styleMask: style, backing: .buffered, defer: false)
         window.title = "Siphon"
@@ -842,63 +1528,81 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         let nameLbl = NSTextField(labelWithString: "Siphon")
         nameLbl.font = NSFont.systemFont(ofSize: 16, weight: .bold)
-        nameLbl.frame = NSRect(x: 68, y: headerY + 19, width: 140, height: 20)
+        nameLbl.frame = NSRect(x: 68, y: headerY + 19, width: 170, height: 20)
         vib.addSubview(nameLbl)
 
         statusLbl = NSTextField(labelWithString: "Idle")
         statusLbl.font = NSFont.systemFont(ofSize: 11.5, weight: .regular)
         statusLbl.textColor = .secondaryLabelColor
         statusLbl.lineBreakMode = .byTruncatingMiddle
-        statusLbl.frame = NSRect(x: 68, y: headerY + 3, width: 152, height: 16)
+        statusLbl.frame = NSRect(x: 68, y: headerY + 3, width: 186, height: 16)
         vib.addSubview(statusLbl)
 
         powerPill = PowerPillButton(frame: NSRect(x: w - 82, y: headerY + 7, width: 64, height: 28))
         powerPill.onClick = { [weak self] in self?.handleMasterToggle() }
         vib.addSubview(powerPill)
 
-        // 2. Two Frosted Control Center Tiles (Capture & Auto)
-        let tileY = h - 160
+        // 2. Native Tab Switcher (Control | Feed)
+        let tabY = h - 114
+        tabSeg = NSSegmentedControl(labels: ["Control", "Feed"], trackingMode: .selectOne, target: self, action: #selector(handleTabChange(_:)))
+        tabSeg.frame = NSRect(x: 18, y: tabY, width: w - 36, height: 26)
+        tabSeg.setWidth((w - 40) / 2, forSegment: 0)
+        tabSeg.setWidth((w - 40) / 2, forSegment: 1)
+        tabSeg.selectedSegment = 0
+        vib.addSubview(tabSeg)
+
+        // Content container shared between Control tab and Feed tab
+        let contentY: CGFloat = 72
+        let contentH: CGFloat = tabY - contentY - 10
+        let contentFrame = NSRect(x: 0, y: contentY, width: w, height: contentH)
+
+        // --- TAB 0: CONTROL VIEW ---
+        controlView = NSView(frame: contentFrame)
+        vib.addSubview(controlView)
+
+        let tileY = contentH - 72
+        let tileW: CGFloat = (w - 36 - 10) / 2
         captureTile = GlassTileButton(
-            frame: NSRect(x: 18, y: tileY, width: 133, height: 70),
+            frame: NSRect(x: 18, y: tileY, width: tileW, height: 70),
             symbol: "antenna.radiowaves.left.and.right",
             title: "Capture",
             subtitle: "WeChat Off",
             accent: ACCENT_TEAL
         )
-        captureTile.toolTip = "WeChat Channels local proxy capture"
+        captureTile.toolTip = "WeChat Channels local proxy capture (in-WeChat button + Siphon Feed)"
         captureTile.onClick = { [weak self] in self?.handleWxToggle() }
-        vib.addSubview(captureTile)
+        controlView.addSubview(captureTile)
 
         autoTile = GlassTileButton(
-            frame: NSRect(x: 161, y: tileY, width: 133, height: 70),
+            frame: NSRect(x: 18 + tileW + 10, y: tileY, width: tileW, height: 70),
             symbol: "sparkles",
             title: "Auto",
-            subtitle: "Inbox Off",
+            subtitle: "Watch Off",
             accent: ACCENT_GOLD
         )
-        autoTile.toolTip = "Automatically transcribe new videos in inbox"
+        autoTile.toolTip = "Automatically transcribe new videos saved from WeChat"
         autoTile.onClick = { [weak self] in self?.handleWatchToggle() }
-        vib.addSubview(autoTile)
+        controlView.addSubview(autoTile)
 
-        // 3. Compact Model Selector Row (Icon + Segmented Pill)
-        let modelY = h - 204
+        // Model Selector Row
+        let modelY = tileY - 40
         let cpuIcon = NSImageView(frame: NSRect(x: 20, y: modelY + 5, width: 16, height: 16))
         cpuIcon.image = sfImage("cpu", pointSize: 13, weight: .medium)
         cpuIcon.contentTintColor = .secondaryLabelColor
         cpuIcon.toolTip = "Local Apple Silicon MLX Model"
-        vib.addSubview(cpuIcon)
+        controlView.addSubview(cpuIcon)
 
         modelSeg = NSSegmentedControl(labels: ["1.7B Pro", "0.6B Fast"], trackingMode: .selectOne, target: self, action: #selector(handleModelChange(_:)))
         modelSeg.frame = NSRect(x: 44, y: modelY, width: w - 62, height: 26)
         modelSeg.setWidth((w - 66) / 2, forSegment: 0)
         modelSeg.setWidth((w - 66) / 2, forSegment: 1)
         modelSeg.toolTip = "1.7B Pro: Best accuracy (~12x) · 0.6B Fast: Ultra fast (~25x)"
-        vib.addSubview(modelSeg)
+        controlView.addSubview(modelSeg)
 
-        // 4. Three Compact Icon-Pill Toggles (SRT · Copy · Menu Anim)
-        let pillY = h - 246
-        let pillW: CGFloat = 87
-        let gap: CGFloat = 7.5
+        // Three Compact Icon-Pill Toggles (SRT · Copy · Menu Anim)
+        let pillY = modelY - 40
+        let gap: CGFloat = 8
+        let pillW: CGFloat = (w - 36 - gap * 2) / 3.0
 
         srtPill = IconPillToggle(
             frame: NSRect(x: 18, y: pillY, width: pillW, height: 28),
@@ -908,7 +1612,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             accent: ACCENT_TEAL
         )
         srtPill.onClick = { [weak self] in self?.handleMenuSrtToggle() }
-        vib.addSubview(srtPill)
+        controlView.addSubview(srtPill)
 
         copyPill = IconPillToggle(
             frame: NSRect(x: 18 + pillW + gap, y: pillY, width: pillW, height: 28),
@@ -918,7 +1622,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             accent: ACCENT_TEAL
         )
         copyPill.onClick = { [weak self] in self?.handleMenuCopyToggle() }
-        vib.addSubview(copyPill)
+        controlView.addSubview(copyPill)
 
         animPill = IconPillToggle(
             frame: NSRect(x: 18 + (pillW + gap) * 2, y: pillY, width: pillW, height: 28),
@@ -929,7 +1633,53 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         )
         animPill.isOn = true
         animPill.onClick = { [weak self] in self?.toggleAndPreviewAnim() }
-        vib.addSubview(animPill)
+        controlView.addSubview(animPill)
+
+        // Default Download Location Row (with Change… picker)
+        let folderY = pillY - 54
+        folderRow = FolderRowView(frame: NSRect(x: 18, y: folderY, width: w - 36, height: 42))
+        folderRow.setPath(settings.download_dir)
+        folderRow.onOpenFolder = { [weak self] in self?.handleOpenDownloads() }
+        folderRow.onChangeFolder = { [weak self] in self?.handleChooseDownloadDir() }
+        controlView.addSubview(folderRow)
+
+        // --- TAB 1: CAPTURED FEED VIEW ---
+        feedView = NSView(frame: contentFrame)
+        feedView.isHidden = true
+        vib.addSubview(feedView)
+
+        feedHeaderLbl = NSTextField(labelWithString: "Videos opened in WeChat appear here")
+        feedHeaderLbl.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        feedHeaderLbl.textColor = .secondaryLabelColor
+        feedHeaderLbl.frame = NSRect(x: 18, y: contentH - 22, width: w - 92, height: 16)
+        feedView.addSubview(feedHeaderLbl)
+
+        let clearBtn = CompactPillButton(
+            frame: NSRect(x: w - 66, y: contentH - 25, width: 48, height: 22),
+            symbol: nil,
+            title: "Clear",
+            tooltip: "Clear captured video list",
+            accent: nil
+        )
+        clearBtn.onClick = { [weak self] in self?.handleClearFeed() }
+        feedView.addSubview(clearBtn)
+
+        let scrollFrame = NSRect(x: 18, y: 2, width: w - 36, height: contentH - 34)
+        feedScroll = NSScrollView(frame: scrollFrame)
+        feedScroll.drawsBackground = false
+        feedScroll.hasVerticalScroller = true
+        feedScroll.autohidesScrollers = true
+        feedScroll.borderType = .noBorder
+        feedDocView = FlippedDocumentView(frame: NSRect(x: 0, y: 0, width: scrollFrame.width, height: scrollFrame.height))
+        feedScroll.documentView = feedDocView
+        feedView.addSubview(feedScroll)
+
+        feedEmptyLbl = NSTextField(wrappingLabelWithString: "Turn Capture ON and open any video in WeChat Channels.\n\nYou can download directly inside WeChat OR right here in Siphon — zero ban risk.")
+        feedEmptyLbl.alignment = .center
+        feedEmptyLbl.font = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+        feedEmptyLbl.textColor = .secondaryLabelColor
+        feedEmptyLbl.frame = NSRect(x: 24, y: scrollFrame.height / 2 - 42, width: scrollFrame.width - 48, height: 84)
+        feedView.addSubview(feedEmptyLbl)
 
         // Subtle hair-line separator
         let sep = NSBox(frame: NSRect(x: 18, y: 66, width: w - 36, height: 1))
@@ -942,8 +1692,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let actions: [(String, String, String, Bool, () -> Void)] = [
             ("plus.circle", "File", "Transcribe a local video/audio file", false, { [weak self] in self?.handlePickFile() }),
             ("doc.on.doc", "Copy", "Copy latest transcript to clipboard", false, { [weak self] in self?.handleCopyLatest() }),
-            ("folder", "Output", "Open Transcripts folder", false, { [weak self] in self?.handleOpenTranscripts() }),
-            ("tray.and.arrow.down", "Inbox", "Open Inbox watch folder", false, { [weak self] in self?.handleOpenInbox() }),
+            ("doc.text", "Output", "Open Transcripts folder", false, { [weak self] in self?.handleOpenTranscripts() }),
+            ("arrow.down.circle", "Downloads", "Open default Downloads folder", false, { [weak self] in self?.handleOpenDownloads() }),
             ("power", "Quit", "Stop capture & quit Siphon", true, { [weak self] in self?.handleQuit() }),
         ]
         for (idx, item) in actions.enumerated() {
@@ -1069,7 +1819,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         mWx.state = wxOn ? .on : .off
 
         autoTile.isOn = watchOn
-        autoTile.setSubtitle(watchOn ? "Watching" : "Inbox Off")
+        autoTile.setSubtitle(watchOn ? "Watching" : "Watch Off")
         mWatch.state = watchOn ? .on : .off
 
         let is17 = settings.model != "0.6b"
@@ -1087,11 +1837,412 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         animPill.updateContent(symbol: isWave ? "waveform" : "circle.inset.filled", text: isWave ? "Wave" : "Dot")
         mAnimWave.state = isWave ? .on : .off
         mAnimDot.state = isWave ? .off : .on
+
+        folderRow.setPath(settings.download_dir)
+
+        let feedCount = capturedVideos.count
+        tabSeg.setLabel(feedCount > 0 ? "Feed (\(feedCount))" : "Feed", forSegment: 1)
+        mFeed.title = "Captured Feed (\(feedCount))"
+        feedHeaderLbl.stringValue = wxOn
+            ? (feedCount > 0 ? "\(feedCount) video\(feedCount == 1 ? "" : "s") captured from WeChat" : "Listening for WeChat Channels videos…")
+            : (feedCount > 0 ? "\(feedCount) captured · Turn Capture ON to download" : "Turn Capture ON to capture WeChat videos")
     }
 
-    // MARK: Actions
+    // MARK: Actions & Captured Feed
 
     @objc func handleShowPanel() { showWindow() }
+
+    @objc func handleShowFeedTab() {
+        tabSeg.selectedSegment = 1
+        updateVisibleTab()
+        showWindow()
+    }
+
+    @objc func handleTabChange(_ sender: NSSegmentedControl) {
+        updateVisibleTab()
+    }
+
+    func updateVisibleTab() {
+        let showFeed = (tabSeg.selectedSegment == 1)
+        controlView.isHidden = showFeed
+        feedView.isHidden = !showFeed
+        if showFeed {
+            rebuildFeedList()
+        }
+    }
+
+    @objc func handleClearFeed() {
+        capturedVideos.removeAll()
+        rebuildFeedList()
+        refreshUI()
+    }
+
+    func ingestCapturedVideo(_ video: CapturedVideo) {
+        if let idx = capturedVideos.firstIndex(where: { $0.id == video.id }) {
+            // Preserve existing download state if already downloading/saved
+            var updated = video
+            updated.state = capturedVideos[idx].state
+            updated.taskId = capturedVideos[idx].taskId
+            capturedVideos.remove(at: idx)
+            capturedVideos.insert(updated, at: 0)
+        } else {
+            capturedVideos.insert(video, at: 0)
+            if capturedVideos.count > 60 {
+                capturedVideos = Array(capturedVideos.prefix(60))
+            }
+        }
+        rebuildFeedList()
+        refreshUI()
+    }
+
+    func updateVideoState(id: String, state: VideoDownloadState, taskId: Int? = nil) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if let idx = self.capturedVideos.firstIndex(where: { $0.id == id }) {
+                self.capturedVideos[idx].state = state
+                if let tid = taskId { self.capturedVideos[idx].taskId = tid }
+                self.rebuildFeedList()
+            }
+        }
+    }
+
+    func rebuildFeedList() {
+        guard feedDocView != nil else { return }
+        feedDocView.subviews.forEach { $0.removeFromSuperview() }
+        feedEmptyLbl.isHidden = !capturedVideos.isEmpty
+
+        let cardW = feedScroll.frame.width - 2
+        let cardH: CGFloat = 72
+        let spacing: CGFloat = 8
+        var y: CGFloat = 2
+
+        for video in capturedVideos {
+            let vid = video.id
+            let card = CapturedVideoCardView(
+                frame: NSRect(x: 0, y: y, width: cardW, height: cardH),
+                video: video,
+                onSave: { [weak self] in self?.startInAppDownload(videoId: vid, andTranscribe: false) },
+                onTranscribe: { [weak self] in self?.startInAppDownload(videoId: vid, andTranscribe: true) },
+                onReveal: { path in
+                    let url = URL(fileURLWithPath: path)
+                    if FileManager.default.fileExists(atPath: url.path) {
+                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                    } else {
+                        NSWorkspace.shared.open(url.deletingLastPathComponent())
+                    }
+                },
+                onTranscribeLocal: { [weak self] path in
+                    guard let self = self else { return }
+                    let url = URL(fileURLWithPath: path)
+                    guard FileManager.default.fileExists(atPath: url.path) else {
+                        notify(title: "Siphon", subtitle: "File not found", body: url.lastPathComponent)
+                        return
+                    }
+                    self.updateVideoState(id: vid, state: .transcribing)
+                    self.workerQueue.async { [weak self] in
+                        self?.transcribeFile(url)
+                        self?.updateVideoState(id: vid, state: .transcribed(path: url.path))
+                    }
+                }
+            )
+            feedDocView.addSubview(card)
+            y += cardH + spacing
+        }
+
+        let totalH = max(feedScroll.frame.height, y + 4)
+        feedDocView.frame = NSRect(x: 0, y: 0, width: cardW, height: totalH)
+    }
+
+    func startInAppDownload(videoId: String, andTranscribe: Bool) {
+        guard let video = capturedVideos.first(where: { $0.id == videoId }) else { return }
+        guard isTCPPortOpen(host: "127.0.0.1", port: WX_API_PORT) else {
+            notify(title: "Siphon", subtitle: "Capture is OFF", body: "Turn Capture ON first to download WeChat videos.")
+            return
+        }
+
+        let dlDir = downloadDirURL().path
+        try? FileManager.default.createDirectory(atPath: dlDir, withIntermediateDirectories: true)
+
+        updateVideoState(id: videoId, state: .starting)
+
+        if !andTranscribe {
+            stateLock.lock()
+            activeDownloadOnlyCount += 1
+            stateLock.unlock()
+        }
+
+        downloadQueue.async { [weak self] in
+            guard let self = self else { return }
+            guard let feedObj = try? JSONSerialization.jsonObject(with: video.rawFeedJSON) else {
+                self.finishDownloadOnlySlotIfNeeded(andTranscribe: andTranscribe)
+                self.updateVideoState(id: videoId, state: .failed(message: "Invalid feed payload"))
+                return
+            }
+
+            let payload: [String: Any] = [
+                "objects": [
+                    [
+                        "platform": "wxchannels",
+                        "content": feedObj,
+                        "download_dir": dlDir,
+                        "auto_start": true,
+                        "config": [
+                            "download_cover": false,
+                            "existing_action": "duplicate"
+                        ]
+                    ]
+                ]
+            ]
+
+            guard let reqBody = try? JSONSerialization.data(withJSONObject: payload),
+                  let url = URL(string: "http://127.0.0.1:\(WX_API_PORT)/api/v1/download_task/create") else {
+                self.finishDownloadOnlySlotIfNeeded(andTranscribe: andTranscribe)
+                self.updateVideoState(id: videoId, state: .failed(message: "Bad request"))
+                return
+            }
+
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = reqBody
+            req.timeoutInterval = 15
+
+            let sem = DispatchSemaphore(value: 0)
+            var respData: Data?
+            var respErr: Error?
+            URLSession.shared.dataTask(with: req) { d, _, e in
+                respData = d
+                respErr = e
+                sem.signal()
+            }.resume()
+            sem.wait()
+
+            if let err = respErr {
+                self.finishDownloadOnlySlotIfNeeded(andTranscribe: andTranscribe)
+                self.updateVideoState(id: videoId, state: .failed(message: err.localizedDescription))
+                return
+            }
+
+            guard let data = respData,
+                  let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let code = (root["code"] as? NSNumber)?.intValue, code == 0,
+                  let dataDict = root["data"] as? [String: Any] else {
+                let errMsg = ((try? JSONSerialization.jsonObject(with: respData ?? Data())) as? [String: Any])?["msg"] as? String ?? "API rejected task"
+                self.finishDownloadOnlySlotIfNeeded(andTranscribe: andTranscribe)
+                self.updateVideoState(id: videoId, state: .failed(message: errMsg))
+                return
+            }
+
+            var taskId: Int? = nil
+            var initialFilePath: String? = nil
+
+            if let tasks = dataDict["tasks"] as? [[String: Any]], let first = tasks.first {
+                let itemCode = (first["code"] as? NSNumber)?.intValue ?? 0
+                if itemCode != 0 {
+                    let msg = (first["msg"] as? String) ?? "Task creation failed"
+                    self.finishDownloadOnlySlotIfNeeded(andTranscribe: andTranscribe)
+                    self.updateVideoState(id: videoId, state: .failed(message: msg))
+                    return
+                }
+                if let tData = first["data"] as? [String: Any] {
+                    taskId = (tData["id"] as? NSNumber)?.intValue
+                    if let resArr = tData["resources"] as? [[String: Any]], let r0 = resArr.first {
+                        initialFilePath = r0["file_path"] as? String
+                    }
+                }
+            }
+            if taskId == nil, let ids = dataDict["ids"] as? [NSNumber], let firstId = ids.first {
+                taskId = firstId.intValue
+            }
+
+            guard let tid = taskId else {
+                self.finishDownloadOnlySlotIfNeeded(andTranscribe: andTranscribe)
+                self.updateVideoState(id: videoId, state: .failed(message: "No task ID returned"))
+                return
+            }
+
+            if let p = initialFilePath, !p.isEmpty {
+                self.markSkipAutoTranscribe(path: p)
+                self.markSkipAutoTranscribe(path: p + ".mp4")
+            }
+
+            self.updateVideoState(id: videoId, state: .downloading(progress: 1), taskId: tid)
+            self.pollDownloadTask(videoId: videoId, videoTitle: video.title, taskId: tid, downloadDir: dlDir, andTranscribe: andTranscribe)
+        }
+    }
+
+    private func markSkipAutoTranscribe(path: String) {
+        let std = URL(fileURLWithPath: path).standardizedFileURL.path
+        stateLock.lock()
+        skipAutoTranscribePaths.insert(std)
+        seenFiles.insert(std)
+        stateLock.unlock()
+    }
+
+    private func finishDownloadOnlySlotIfNeeded(andTranscribe: Bool) {
+        guard !andTranscribe else { return }
+        stateLock.lock()
+        activeDownloadOnlyCount = max(0, activeDownloadOnlyCount - 1)
+        stateLock.unlock()
+    }
+
+    private func pollDownloadTask(videoId: String, videoTitle: String, taskId: Int, downloadDir: String, andTranscribe: Bool) {
+        defer { finishDownloadOnlySlotIfNeeded(andTranscribe: andTranscribe) }
+
+        guard let url = URL(string: "http://127.0.0.1:\(WX_API_PORT)/api/v1/download_task/list?task_id=\(taskId)") else {
+            updateVideoState(id: videoId, state: .failed(message: "Bad poll URL"))
+            return
+        }
+
+        let maxAttempts = 600 // up to 6 minutes for huge videos
+        for _ in 0..<maxAttempts {
+            Thread.sleep(forTimeInterval: 0.6)
+
+            let sem = DispatchSemaphore(value: 0)
+            var respData: Data?
+            URLSession.shared.dataTask(with: url) { d, _, _ in
+                respData = d
+                sem.signal()
+            }.resume()
+            sem.wait()
+
+            guard let data = respData,
+                  let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let payload = root["data"] as? [String: Any] else {
+                continue
+            }
+
+            // Task list endpoint may return either direct task object or { list: [task] }
+            let taskObj: [String: Any]
+            if let list = payload["list"] as? [[String: Any]], let first = list.first {
+                taskObj = first
+            } else {
+                taskObj = payload
+            }
+
+            let status = (taskObj["status"] as? NSNumber)?.intValue ?? 0
+            let progress = (taskObj["progress"] as? NSNumber)?.intValue ?? 0
+
+            // Pre-register any reported file paths so Auto-Watcher doesn't race us
+            var foundPath: String? = nil
+            if let files = taskObj["files"] as? [[String: Any]] {
+                for f in files {
+                    if let fp = f["file_path"] as? String, !fp.isEmpty {
+                        markSkipAutoTranscribe(path: fp)
+                        if foundPath == nil || fp.lowercased().hasSuffix(".mp4") { foundPath = fp }
+                    } else if let name = f["name"] as? String, !name.isEmpty {
+                        let dir = (f["download_dir"] as? String) ?? downloadDir
+                        let joined = URL(fileURLWithPath: dir).appendingPathComponent(name).path
+                        markSkipAutoTranscribe(path: joined)
+                        if foundPath == nil || joined.lowercased().hasSuffix(".mp4") { foundPath = joined }
+                    }
+                }
+            }
+            if foundPath == nil, let res = taskObj["resources"] as? [[String: Any]] {
+                for r in res {
+                    if let fp = r["file_path"] as? String, !fp.isEmpty {
+                        markSkipAutoTranscribe(path: fp)
+                        if foundPath == nil || fp.lowercased().hasSuffix(".mp4") { foundPath = fp }
+                    }
+                }
+            }
+
+            switch status {
+            case 0, 1, 2, 4: // pending, preparing, downloading, merging
+                updateVideoState(id: videoId, state: .downloading(progress: max(1, min(99, progress))), taskId: taskId)
+            case 5: // completed
+                var finalPath = foundPath ?? ""
+                if finalPath.isEmpty || !FileManager.default.fileExists(atPath: finalPath) {
+                    if !finalPath.isEmpty && FileManager.default.fileExists(atPath: finalPath + ".mp4") {
+                        finalPath += ".mp4"
+                    } else if let latest = newestMediaFile(in: URL(fileURLWithPath: downloadDir)) {
+                        finalPath = latest.path
+                    }
+                }
+                if !finalPath.isEmpty {
+                    markSkipAutoTranscribe(path: finalPath)
+                }
+
+                if andTranscribe && !finalPath.isEmpty {
+                    updateVideoState(id: videoId, state: .transcribing, taskId: taskId)
+                    let fileURL = URL(fileURLWithPath: finalPath)
+                    workerQueue.async { [weak self] in
+                        self?.transcribeFile(fileURL)
+                        self?.updateVideoState(id: videoId, state: .transcribed(path: fileURL.path), taskId: taskId)
+                    }
+                } else {
+                    let savedTarget = finalPath.isEmpty ? downloadDir : finalPath
+                    updateVideoState(id: videoId, state: .saved(path: savedTarget), taskId: taskId)
+                    notify(
+                        title: "Siphon · Video Saved",
+                        subtitle: String(videoTitle.prefix(45)),
+                        body: "Saved to \(abbreviatePath(downloadDir))"
+                    )
+                }
+                return
+            case 6, 7: // failed / canceled
+                let errMsg = (taskObj["error"] as? String) ?? "Download failed"
+                updateVideoState(id: videoId, state: .failed(message: errMsg.isEmpty ? "Download failed" : errMsg), taskId: taskId)
+                return
+            default:
+                break
+            }
+        }
+        updateVideoState(id: videoId, state: .failed(message: "Timed out"), taskId: taskId)
+    }
+
+    private func newestMediaFile(in folder: URL) -> URL? {
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: folder,
+            includingPropertiesForKeys: [.contentModificationDateKey]
+        ) else { return nil }
+        return files
+            .filter { MEDIA_EXTS.contains($0.pathExtension.lowercased()) }
+            .sorted {
+                let d1 = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                let d2 = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                return d1 > d2
+            }
+            .first
+    }
+
+    @objc func handleChooseDownloadDir() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose Default Download Folder"
+        panel.prompt = "Select Folder"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = downloadDirURL()
+        NSApp.activate(ignoringOtherApps: true)
+        if panel.runModal() == .OK, let url = panel.url {
+            settings.download_dir = url.path
+            try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            saveSettings()
+            syncWxConfigAndHook()
+            seedSeenFiles()
+            refreshUI()
+            notify(
+                title: "Siphon · Download Folder",
+                subtitle: abbreviatePath(url.path),
+                body: isWxRunning() ? "Applying to Capture now…" : "New videos will save here."
+            )
+            // If Capture is active, cleanly restart wx_video_download so the in-WeChat button also uses the new folder
+            if isWxRunning() {
+                wxQueue.async { [weak self] in
+                    self?.stopWxSync()
+                    self?.startWxSync()
+                }
+            }
+        }
+    }
+
+    @objc func handleOpenDownloads() {
+        let url = downloadDirURL()
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(url)
+    }
 
     @objc func handleMasterToggle() {
         stateLock.lock()
@@ -1209,6 +2360,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func handleOpenInbox() { NSWorkspace.shared.open(INBOX_URL) }
 
     @objc func handleQuit() {
+        feedServer.stop()
         stopAnimTimer()
         stopWatcher()
         if isWxRunning() || isProxyOn2023() {
@@ -1242,6 +2394,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
 
+        syncWxConfigAndHook()
         setStatus("Starting Capture…")
 
         let proc = Process()
@@ -1265,7 +2418,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             stateLock.unlock()
             for _ in 0..<14 {
                 if !proc.isRunning { break }
-                if isTCPPortOpen(host: "127.0.0.1", port: 2022) && isProxyOn2023() {
+                if isTCPPortOpen(host: "127.0.0.1", port: WX_API_PORT) && isProxyOn2023() {
                     ok = true
                     break
                 }
@@ -1275,7 +2428,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         if ok {
             setStatus("Idle")
-            notify(title: "Siphon", subtitle: "Capture Active", body: "Open WeChat Channels & click Download.")
+            notify(title: "Siphon", subtitle: "Capture Active", body: "Download inside WeChat or from Siphon's Feed tab.")
             return
         }
 
@@ -1300,11 +2453,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         for _ in 0..<20 {
-            if isTCPPortOpen(host: "127.0.0.1", port: 2022) { break }
+            if isTCPPortOpen(host: "127.0.0.1", port: WX_API_PORT) { break }
             Thread.sleep(forTimeInterval: 0.25)
         }
         setStatus("Idle")
-        notify(title: "Siphon", subtitle: "Capture Active", body: "Open WeChat Channels & click Download.")
+        notify(title: "Siphon", subtitle: "Capture Active", body: "Download inside WeChat or from Siphon's Feed tab.")
     }
 
     func stopWxSync() {
@@ -1381,21 +2534,42 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func scanInboxOnce() {
-        guard let files = try? FileManager.default.contentsOfDirectory(at: INBOX_URL, includingPropertiesForKeys: [.fileSizeKey]) else { return }
-        for f in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-            stateLock.lock()
-            let active = watcherRunning
-            stateLock.unlock()
-            if !active { return }
+        // Pause auto-scan of download_dir while an explicit "Save Only" download is in flight
+        stateLock.lock()
+        let dlOnlyInFlight = activeDownloadOnlyCount > 0
+        stateLock.unlock()
 
-            if f.lastPathComponent.hasPrefix(".") { continue }
-            guard MEDIA_EXTS.contains(f.pathExtension.lowercased()) else { continue }
-            let key = f.standardizedFileURL.path
-            if seenFiles.contains(key) { continue }
+        var foldersToScan: [URL] = [INBOX_URL]
+        if !dlOnlyInFlight {
+            let dlURL = downloadDirURL()
+            if dlURL.standardizedFileURL.path != INBOX_URL.standardizedFileURL.path {
+                foldersToScan.append(dlURL)
+            }
+        }
 
-            if waitUntilStable(f) {
-                transcribeFile(f)
-                seenFiles.insert(key)
+        for folder in foldersToScan {
+            guard let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.fileSizeKey]) else { continue }
+            for f in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                stateLock.lock()
+                let active = watcherRunning
+                let key = f.standardizedFileURL.path
+                let alreadyHandled = seenFiles.contains(key) || skipAutoTranscribePaths.contains(key)
+                stateLock.unlock()
+                if !active { return }
+                if f.lastPathComponent.hasPrefix(".") { continue }
+                guard MEDIA_EXTS.contains(f.pathExtension.lowercased()) else { continue }
+                if alreadyHandled { continue }
+
+                if waitUntilStable(f) {
+                    stateLock.lock()
+                    let skipNow = seenFiles.contains(key) || skipAutoTranscribePaths.contains(key)
+                    stateLock.unlock()
+                    if skipNow { continue }
+                    transcribeFile(f)
+                    stateLock.lock()
+                    seenFiles.insert(key)
+                    stateLock.unlock()
+                }
             }
         }
     }

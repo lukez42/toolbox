@@ -1,9 +1,10 @@
-# Template configuration for wx_channels_download (populated by setup.sh)
+# Template configuration for wx_channels_download (populated by setup.sh & Siphon.app)
 download:
   filenameTemplate: "{{filename}}_{{spec}}"
-  dir: "__INBOX_DIR__"
+  dir: "__DOWNLOAD_DIR__"
   playDoneAudio: true
   maxRunning: 3
+  defaultActionWhenExisting: "duplicate"
 
 api:
   protocol: "http"
@@ -21,6 +22,9 @@ cert:
   file: "__CERT_PEM__"
   key: "__CERT_KEY__"
   name: "LocalWeChatProxyCA"
+
+inject:
+  globalScript: "global.js"
 
 channels:
   download:

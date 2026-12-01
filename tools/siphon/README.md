@@ -10,7 +10,10 @@
 
 ## Features
 
-- **Zero-ban-risk WeChat Channels capture:** Runs [`wx_channels_download`](https://github.com/ltaoo/wx_channels_download) locally with a **unique, private per-machine Root CA** (`LocalWeChatProxyCA`) generated on your Mac. No WeChat cookies, logins, or unofficial APIs are touched — you just watch a video in WeChat Desktop and click the injected download button.
+- **Dual-option, zero-ban-risk WeChat Channels capture:** Runs [`wx_channels_download`](https://github.com/ltaoo/wx_channels_download) locally with a **unique, private per-machine Root CA** (`LocalWeChatProxyCA`) generated on your Mac. No WeChat cookies, logins, or unofficial APIs are touched — giving you **both** ways to save videos:
+  1. **Inside WeChat Desktop:** Click the injected **Download** button right in the Channels video player.
+  2. **Inside Siphon's `Feed` tab:** Every video you open in WeChat Channels passively appears in Siphon with one-click **Save** (video only) or **Transcribe** (download + MLX ASR) and live progress.
+- **Configurable default download folder:** Defaults to `~/Downloads/Siphon` on first install and can be changed anytime inside Siphon (**Save To → Change…** or Menu Bar → **Change Download Folder…**). Both in-WeChat and in-Siphon downloads automatically save there.
 - **Fast local Apple Silicon transcription (MLX):** Uses `mlx-qwen3-asr` on the Metal GPU:
   - **`Qwen3-ASR-1.7B` (Best Accuracy)** — ~12× real-time on M1 Max (a 7m45s video transcribes in ~38s).
   - **`Qwen3-ASR-0.6B` (Fastest)** — ~25× real-time on M1 Max (a 4m07s video transcribes in ~10s).
@@ -80,12 +83,16 @@ Open **Siphon** via Spotlight (`⌘ Space` → `Siphon`) or `/Applications/Sipho
 
 The first time you toggle **WeChat Capture** on, macOS will ask for your administrator password to trust your locally generated `LocalWeChatProxyCA` certificate in the System Keychain. This is a one-time setup on your Mac so `wx_channels_download` can inject the download button into WeChat Desktop's Channels player.
 
-### 3. Capture & Transcribe WeChat Channels Videos
+### 3. Capture, Download & Transcribe WeChat Channels Videos
 
-1. Toggle **WeChat Capture** **ON** in Siphon (Siphon automatically enables the local proxy while active and restores your Wi-Fi proxy settings when toggled off or quit).
+1. Toggle **Capture** **ON** in Siphon (Siphon automatically enables the local proxy while active and restores your Wi-Fi proxy settings when toggled off or quit).
 2. Open any video in **WeChat Desktop → Channels (视频号)**.
-3. Click the **Download** button inside the video player — it saves straight into `~/Siphon/inbox/`.
-4. Siphon detects the file automatically, shows live progress in the menu bar, writes `.txt` (+ optional `.srt` / `.vtt` / `.json`) into `~/Siphon/transcripts/`, and copies the text to your clipboard.
+3. Download using **either** option:
+   - **Option A (Inside WeChat):** Click the injected **Download** button inside the video player → saves straight to your configured Download Folder (`~/Downloads/Siphon` by default). If **Auto** is ON, Siphon transcribes it automatically.
+   - **Option B (Inside Siphon's `Feed` tab):** Switch to the **Feed** tab in Siphon, where every video you open in WeChat appears automatically with author, duration, size, and resolution. Click **Save** (video only) or **Transcribe** (download + local MLX transcription).
+4. Finished `.txt` (+ optional `.srt` / `.vtt` / `.json`) transcripts are written to `~/Siphon/transcripts/` and copied to your clipboard.
+
+> **Changing your download location:** Click **Change…** on the **Save To** row in Siphon's `Control` tab (or **Change Download Folder…** in the menu bar) to pick any folder on your Mac. Both WeChat-button downloads and Siphon Feed downloads automatically sync to it.
 
 > **First transcription note:** The first run downloads the `Qwen3-ASR` model weights from Hugging Face (~1.2 GB for `0.6B`, ~3.5 GB for `1.7B`) into `~/.cache/huggingface/`. Subsequent runs are completely offline and instant.
 
@@ -134,6 +141,7 @@ Source code stays in this repo; all runtime data, private keys, and outputs live
 | `setup.sh` | One-command Apple Silicon bootstrapper |
 | `build_app.sh` | Compiles, signs, and registers `/Applications/Siphon.app` |
 | `config/wx_channels.example.yaml` | Safe config template for `wx_channels_download` |
+| `config/siphon_feed_hook.js` | Passive `WXU.onFeed` bridge forwarding opened videos to `127.0.0.1:2024` |
 | `scripts/watch_transcribe.py` | Headless CLI folder watcher |
 | `scripts/render_icon.swift` | Pure CoreGraphics generator for `assets/siphon_icon.png` |
 | `assets/siphon_icon.png` & `SiphonIcon.icns` | App icon artwork and multi-resolution macOS icon bundle |
