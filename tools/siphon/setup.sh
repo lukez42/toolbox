@@ -1,36 +1,41 @@
 #!/bin/zsh
 # One-command macOS (Apple Silicon) installer for Siphon.
-# Bootstraps ~/Siphon (venv + mlx-qwen3-asr, wx_channels_download, private per-machine Root CA,
-# passive feed hook), creates ~/Downloads/Siphon, and builds /Applications/Siphon.app.
+# Bootstraps internal engine in ~/Siphon (.venv + mlx-qwen3-asr + playwright, wx_channels_download,
+# private per-machine Root CA), creates unified output folder ~/Downloads/Siphon/{Videos,Transcripts},
+# and builds /Applications/Siphon.app.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SIPHON_HOME="${SIPHON_HOME:-$HOME/Siphon}"
-DOWNLOAD_DIR="${SIPHON_DOWNLOAD_DIR:-$HOME/Downloads/Siphon}"
+OUTPUT_DIR="${SIPHON_OUTPUT_DIR:-${SIPHON_DOWNLOAD_DIR:-$HOME/Downloads/Siphon}}"
+VIDEOS_DIR="$OUTPUT_DIR/Videos"
+TRANSCRIPTS_DIR="$OUTPUT_DIR/Transcripts"
 WX_DIR="$SIPHON_HOME/tools/wx_channels_download"
 CERT_DIR="$WX_DIR/certs"
 
-echo "==> Setting up Siphon in $SIPHON_HOME (default downloads: $DOWNLOAD_DIR)"
-mkdir -p "$SIPHON_HOME"/{inbox,transcripts,logs} "$CERT_DIR" "$DOWNLOAD_DIR"
+echo "==> Setting up Siphon engine in $SIPHON_HOME"
+echo "==> Unified output folder: $OUTPUT_DIR (Videos/ + Transcripts/)"
+mkdir -p "$SIPHON_HOME"/{inbox,logs} "$CERT_DIR" "$VIDEOS_DIR" "$TRANSCRIPTS_DIR"
 
 # 1. Check prerequisites
-for bin in ffmpeg ffprobe uv swiftc openssl curl; do
+for bin in ffmpeg ffprobe yt-dlp uv swiftc openssl curl; do
   if ! command -v "$bin" >/dev/null 2>&1; then
     echo "ERROR: Missing required dependency '$bin'." >&2
     echo "Install prerequisites on macOS with:" >&2
     echo "  xcode-select --install" >&2
-    echo "  brew install ffmpeg uv" >&2
+    echo "  brew install ffmpeg yt-dlp uv" >&2
     exit 1
   fi
 done
 
-# 2. Set up Python 3.12 virtualenv + mlx-qwen3-asr (Apple Silicon MLX)
+# 2. Set up Python 3.12 virtualenv + mlx-qwen3-asr + playwright (for anonymous Douyin/XHS resolution)
 if [[ ! -x "$SIPHON_HOME/.venv/bin/mlx-qwen3-asr" ]]; then
-  echo "==> Installing mlx-qwen3-asr into $SIPHON_HOME/.venv..."
+  echo "==> Installing mlx-qwen3-asr & playwright into $SIPHON_HOME/.venv..."
   uv venv --python 3.12 "$SIPHON_HOME/.venv"
-  uv pip install --python "$SIPHON_HOME/.venv/bin/python" mlx-qwen3-asr
+  uv pip install --python "$SIPHON_HOME/.venv/bin/python" mlx-qwen3-asr playwright
 else
-  echo "==> mlx-qwen3-asr already installed."
+  echo "==> Ensuring playwright is installed in $SIPHON_HOME/.venv..."
+  uv pip install --python "$SIPHON_HOME/.venv/bin/python" playwright >/dev/null
 fi
 
 # 3. Download latest Apple Silicon wx_channels_download release (if missing)
@@ -71,23 +76,20 @@ else
   echo "==> Existing private Root CA preserved."
 fi
 
-# 5. Install passive WeChat feed capture hook (global.js)
-cp "$SCRIPT_DIR/config/siphon_feed_hook.js" "$WX_DIR/global.js"
-
-# 6. Write wx_channels_download config.yaml if missing
+# 5. Write wx_channels_download config.yaml if missing (Siphon.app keeps hook + Videos dir synced)
 if [[ ! -f "$WX_DIR/config.yaml" ]]; then
   sed \
-    -e "s|__DOWNLOAD_DIR__|$DOWNLOAD_DIR|g" \
+    -e "s|__DOWNLOAD_DIR__|$VIDEOS_DIR|g" \
     -e "s|__CERT_PEM__|$CERT_DIR/local_ca.pem|g" \
     -e "s|__CERT_KEY__|$CERT_DIR/local_ca.key|g" \
     "$SCRIPT_DIR/config/wx_channels.example.yaml" > "$WX_DIR/config.yaml"
   echo "==> Created $WX_DIR/config.yaml"
 fi
 
-# 7. Build /Applications/Siphon.app
+# 6. Build /Applications/Siphon.app
 "$SCRIPT_DIR/build_app.sh" --data-dir "$SIPHON_HOME"
 
 echo ""
 echo "Done! Launch Siphon from Spotlight or /Applications/Siphon.app."
-echo "Default download location: $DOWNLOAD_DIR (changeable anytime inside Siphon)."
+echo "Unified output folder: $OUTPUT_DIR (Videos/ + Transcripts/) — changeable anytime inside Siphon."
 echo "Note: On first WeChat Capture activation, macOS will ask to trust your private LocalWeChatProxyCA cert."

@@ -17,10 +17,10 @@ func resolveSiphonHome() -> URL {
 let ROOT_URL = resolveSiphonHome()
 let ROOT_PATH = ROOT_URL.path
 let INBOX_URL = ROOT_URL.appendingPathComponent("inbox")
-let OUT_URL = ROOT_URL.appendingPathComponent("transcripts")
 let LOGS_URL = ROOT_URL.appendingPathComponent("logs")
 let SETTINGS_URL = ROOT_URL.appendingPathComponent("settings.json")
 let API_KEY_URL = ROOT_URL.appendingPathComponent(".api_key")
+let VENV_PYTHON = ROOT_URL.appendingPathComponent(".venv/bin/python").path
 let ASR_BIN = ROOT_URL.appendingPathComponent(".venv/bin/mlx-qwen3-asr").path
 let WX_DIR = ROOT_URL.appendingPathComponent("tools/wx_channels_download").path
 let WX_BIN = ROOT_URL.appendingPathComponent("tools/wx_channels_download/wx_video_download").path
@@ -1530,6 +1530,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var powerPill: PowerPillButton!
     var tabSeg: NSSegmentedControl!
     var controlView: NSView!
+    var linkView: NSView!
     var feedView: NSView!
     var captureTile: GlassTileButton!
     var autoTile: GlassTileButton!
@@ -1539,6 +1540,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var copyPill: IconPillToggle!
     var animPill: IconPillToggle!
     var folderRow: FolderRowView!
+
+    // Universal Link Paste UI (Phase 2: Douyin · XHS · Bilibili · YouTube)
+    var linkTextField: NSTextField!
+    var linkStatusLbl: NSTextField!
+    var linkProgressFill: NSView!
+    var linkProgressTrack: NSView!
+    var linkResultCard: NSView!
+    var linkResultTitleLbl: NSTextField!
+    var linkResultMetaLbl: NSTextField!
+    var linkLastFilePath: String?
+    var linkBusy = false
 
     // Captured Feed UI
     var feedHeaderLbl: NSTextField!
@@ -1569,12 +1581,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         let fm = FileManager.default
         try? fm.createDirectory(at: INBOX_URL, withIntermediateDirectories: true)
-        try? fm.createDirectory(at: OUT_URL, withIntermediateDirectories: true)
         try? fm.createDirectory(at: LOGS_URL, withIntermediateDirectories: true)
 
         loadSettings()
-        try? fm.createDirectory(at: downloadDirURL(), withIntermediateDirectories: true)
-        saveSettings() // Persist default download_dir on first launch
+        try? fm.createDirectory(at: videosDirURL(), withIntermediateDirectories: true)
+        try? fm.createDirectory(at: transcriptsDirURL(), withIntermediateDirectories: true)
+        saveSettings() // Persist default unified output folder on first launch
         syncWxConfigAndHook()
         seedSeenFiles()
 
@@ -1618,9 +1630,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: Settings & wx_channels_download Sync
 
-    func downloadDirURL() -> URL {
+    /// Unified user output root (default: ~/Downloads/Siphon) containing Videos/ & Transcripts/.
+    func outputRootURL() -> URL {
         let raw = settings.download_dir.isEmpty ? defaultDownloadDirPath() : settings.download_dir
         return URL(fileURLWithPath: (raw as NSString).expandingTildeInPath)
+    }
+
+    func videosDirURL() -> URL {
+        outputRootURL().appendingPathComponent("Videos")
+    }
+
+    func transcriptsDirURL() -> URL {
+        outputRootURL().appendingPathComponent("Transcripts")
     }
 
     func loadSettings() {
@@ -1677,9 +1698,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
 
-        // 2. Sync download.dir & inject.globalScript in config.yaml
-        let dlPath = downloadDirURL().path
+        // 2. Sync download.dir (Videos/ inside unified output folder) & inject.globalScript in config.yaml
+        let dlPath = videosDirURL().path
         try? fm.createDirectory(atPath: dlPath, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: transcriptsDirURL(), withIntermediateDirectories: true)
 
         guard var yaml = try? String(contentsOfFile: WX_CONFIG, encoding: .utf8) else { return }
         let escapedDir = dlPath.replacingOccurrences(of: "\"", with: "\\\"")
@@ -1728,7 +1750,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func seedSeenFiles() {
-        let folders = [INBOX_URL, downloadDirURL()]
+        let folders = [INBOX_URL, videosDirURL()]
         for folder in folders {
             guard let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else { continue }
             for f in files {
@@ -1792,6 +1814,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         mCopy = makeMenuItem("Auto-Copy Clipboard", #selector(handleMenuCopyToggle))
 
         menu.addItem(mShow)
+        menu.addItem(makeMenuItem("Paste Link…", #selector(handleShowLinkTab)))
         menu.addItem(mFeed)
         menu.addItem(mStatus)
         menu.addItem(NSMenuItem.separator())
@@ -1806,9 +1829,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu.addItem(NSMenuItem.separator())
         menu.addItem(makeMenuItem("Transcribe File...", #selector(handlePickFile)))
         menu.addItem(makeMenuItem("Copy Latest", #selector(handleCopyLatest)))
+        menu.addItem(makeMenuItem("Output Folder (Videos + Transcripts)", #selector(handleOpenOutputRoot)))
         menu.addItem(makeMenuItem("Transcripts Folder", #selector(handleOpenTranscripts)))
-        menu.addItem(makeMenuItem("Downloads Folder", #selector(handleOpenDownloads)))
-        menu.addItem(makeMenuItem("Change Download Folder…", #selector(handleChooseDownloadDir)))
+        menu.addItem(makeMenuItem("Videos Folder", #selector(handleOpenVideos)))
+        menu.addItem(makeMenuItem("Change Output Folder…", #selector(handleChooseDownloadDir)))
         menu.addItem(NSMenuItem.separator())
         menu.addItem(makeMenuItem("Quit Siphon", #selector(handleQuit)))
 
@@ -1870,12 +1894,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         powerPill.onClick = { [weak self] in self?.handleMasterToggle() }
         vib.addSubview(powerPill)
 
-        // 2. Native Tab Switcher (Control | Feed)
+        // 2. Native 3-Tab Switcher (Control | Link | Feed)
         let tabY = h - 114
-        tabSeg = NSSegmentedControl(labels: ["Control", "Feed"], trackingMode: .selectOne, target: self, action: #selector(handleTabChange(_:)))
+        tabSeg = NSSegmentedControl(labels: ["Control", "Link", "Feed"], trackingMode: .selectOne, target: self, action: #selector(handleTabChange(_:)))
         tabSeg.frame = NSRect(x: 18, y: tabY, width: w - 36, height: 26)
-        tabSeg.setWidth((w - 40) / 2, forSegment: 0)
-        tabSeg.setWidth((w - 40) / 2, forSegment: 1)
+        tabSeg.setWidth((w - 42) / 3, forSegment: 0)
+        tabSeg.setWidth((w - 42) / 3, forSegment: 1)
+        tabSeg.setWidth((w - 42) / 3, forSegment: 2)
         tabSeg.selectedSegment = 0
         vib.addSubview(tabSeg)
 
@@ -1975,15 +2000,132 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         animPill.onClick = { [weak self] in self?.toggleAndPreviewAnim() }
         controlView.addSubview(animPill)
 
-        // Default Download Location Row (with Change… picker)
+        // Unified Output Folder Row (Videos/ + Transcripts/, with Change… picker)
         let folderY = pillY - 54
         folderRow = FolderRowView(frame: NSRect(x: 18, y: folderY, width: w - 36, height: 42))
         folderRow.setPath(settings.download_dir)
-        folderRow.onOpenFolder = { [weak self] in self?.handleOpenDownloads() }
+        folderRow.onOpenFolder = { [weak self] in self?.handleOpenOutputRoot() }
         folderRow.onChangeFolder = { [weak self] in self?.handleChooseDownloadDir() }
         controlView.addSubview(folderRow)
 
-        // --- TAB 1: CAPTURED FEED VIEW ---
+        // --- TAB 1: UNIVERSAL LINK PASTE VIEW (Douyin · XHS · Bilibili · YouTube) ---
+        linkView = NSView(frame: contentFrame)
+        linkView.isHidden = true
+        vib.addSubview(linkView)
+
+        let linkHint = NSTextField(labelWithString: "Douyin · Xiaohongshu · Bilibili · YouTube")
+        linkHint.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        linkHint.textColor = .secondaryLabelColor
+        linkHint.frame = NSRect(x: 18, y: contentH - 20, width: w - 122, height: 15)
+        linkView.addSubview(linkHint)
+
+        let pasteBtn = CompactPillButton(
+            frame: NSRect(x: w - 110, y: contentH - 23, width: 48, height: 22),
+            symbol: nil,
+            title: "Paste",
+            tooltip: "Paste link or share text from clipboard",
+            accent: ACCENT_TEAL
+        )
+        pasteBtn.onClick = { [weak self] in self?.handlePasteIntoLink() }
+        linkView.addSubview(pasteBtn)
+
+        let linkClearBtn = CompactPillButton(
+            frame: NSRect(x: w - 58, y: contentH - 23, width: 40, height: 22),
+            symbol: nil,
+            title: "Clear",
+            tooltip: "Clear link field",
+            accent: nil
+        )
+        linkClearBtn.onClick = { [weak self] in self?.handleClearLinkField() }
+        linkView.addSubview(linkClearBtn)
+
+        linkTextField = NSTextField(frame: NSRect(x: 18, y: contentH - 92, width: w - 36, height: 62))
+        linkTextField.placeholderString = "Paste any video URL or Chinese share text…"
+        linkTextField.font = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+        linkTextField.usesSingleLineMode = false
+        linkTextField.cell?.wraps = true
+        linkTextField.cell?.isScrollable = false
+        linkTextField.lineBreakMode = .byWordWrapping
+        linkTextField.isBezeled = true
+        linkTextField.bezelStyle = .roundedBezel
+        linkView.addSubview(linkTextField)
+
+        let actionY = contentH - 128
+        let halfW = (w - 36 - 10) / 2
+        let saveLinkBtn = CompactPillButton(
+            frame: NSRect(x: 18, y: actionY, width: halfW, height: 28),
+            symbol: "arrow.down.circle",
+            title: "Save Video",
+            tooltip: "Download watermark-free video to Videos/",
+            accent: ACCENT_TEAL
+        )
+        saveLinkBtn.onClick = { [weak self] in self?.handleLinkAction(andTranscribe: false) }
+        linkView.addSubview(saveLinkBtn)
+
+        let asrLinkBtn = CompactPillButton(
+            frame: NSRect(x: 18 + halfW + 10, y: actionY, width: halfW, height: 28),
+            symbol: "waveform",
+            title: "Transcribe",
+            tooltip: "Download & transcribe to Transcripts/",
+            accent: ACCENT_GOLD
+        )
+        asrLinkBtn.onClick = { [weak self] in self?.handleLinkAction(andTranscribe: true) }
+        linkView.addSubview(asrLinkBtn)
+
+        linkStatusLbl = NSTextField(labelWithString: "Watermark-free · Zero login · Zero ban risk")
+        linkStatusLbl.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        linkStatusLbl.textColor = .secondaryLabelColor
+        linkStatusLbl.lineBreakMode = .byTruncatingTail
+        linkStatusLbl.frame = NSRect(x: 18, y: actionY - 26, width: w - 36, height: 15)
+        linkView.addSubview(linkStatusLbl)
+
+        linkProgressTrack = NSView(frame: NSRect(x: 18, y: actionY - 34, width: w - 36, height: 4))
+        linkProgressTrack.wantsLayer = true
+        linkProgressTrack.layer?.cornerRadius = 2
+        linkProgressTrack.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.10).cgColor
+        linkProgressTrack.isHidden = true
+        linkView.addSubview(linkProgressTrack)
+
+        linkProgressFill = NSView(frame: NSRect(x: 0, y: 0, width: 12, height: 4))
+        linkProgressFill.wantsLayer = true
+        linkProgressFill.layer?.cornerRadius = 2
+        linkProgressFill.layer?.backgroundColor = ACCENT_TEAL.cgColor
+        linkProgressTrack.addSubview(linkProgressFill)
+
+        // Result card for last completed link download
+        linkResultCard = NSView(frame: NSRect(x: 18, y: 4, width: w - 36, height: 54))
+        linkResultCard.wantsLayer = true
+        linkResultCard.layer?.cornerRadius = 10
+        linkResultCard.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.06).cgColor
+        linkResultCard.layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.09).cgColor
+        linkResultCard.layer?.borderWidth = 1
+        linkResultCard.isHidden = true
+        linkView.addSubview(linkResultCard)
+
+        linkResultTitleLbl = NSTextField(labelWithString: "")
+        linkResultTitleLbl.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        linkResultTitleLbl.lineBreakMode = .byTruncatingTail
+        linkResultTitleLbl.frame = NSRect(x: 10, y: 31, width: w - 56, height: 16)
+        linkResultCard.addSubview(linkResultTitleLbl)
+
+        linkResultMetaLbl = NSTextField(labelWithString: "")
+        linkResultMetaLbl.font = NSFont.systemFont(ofSize: 10, weight: .regular)
+        linkResultMetaLbl.textColor = .secondaryLabelColor
+        linkResultMetaLbl.lineBreakMode = .byTruncatingTail
+        linkResultMetaLbl.frame = NSRect(x: 10, y: 15, width: w - 132, height: 14)
+        linkResultCard.addSubview(linkResultMetaLbl)
+
+        let revealLinkBtn = CompactPillButton(
+            frame: NSRect(x: linkResultCard.frame.width - 74, y: 8, width: 64, height: 22),
+            symbol: "folder",
+            title: "Reveal",
+            tooltip: "Show downloaded file in Finder",
+            accent: ACCENT_TEAL
+        )
+        revealLinkBtn.onClick = { [weak self] in self?.handleRevealLastLinkFile() }
+        linkResultCard.addSubview(revealLinkBtn)
+
+        // --- TAB 2: CAPTURED FEED VIEW (WeChat Channels) ---
         feedView = NSView(frame: contentFrame)
         feedView.isHidden = true
         vib.addSubview(feedView)
@@ -2032,8 +2174,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let actions: [(String, String, String, Bool, () -> Void)] = [
             ("plus.circle", "File", "Transcribe a local video/audio file", false, { [weak self] in self?.handlePickFile() }),
             ("doc.on.doc", "Copy", "Copy latest transcript to clipboard", false, { [weak self] in self?.handleCopyLatest() }),
-            ("doc.text", "Output", "Open Transcripts folder", false, { [weak self] in self?.handleOpenTranscripts() }),
-            ("arrow.down.circle", "Downloads", "Open default Downloads folder", false, { [weak self] in self?.handleOpenDownloads() }),
+            ("doc.text", "Text", "Open Transcripts folder", false, { [weak self] in self?.handleOpenTranscripts() }),
+            ("film", "Videos", "Open Videos folder", false, { [weak self] in self?.handleOpenVideos() }),
             ("power", "Quit", "Stop capture & quit Siphon", true, { [weak self] in self?.handleQuit() }),
         ]
         for (idx, item) in actions.enumerated() {
@@ -2186,19 +2328,26 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         folderRow.setPath(settings.download_dir)
 
         let feedCount = capturedVideos.count
-        tabSeg.setLabel(feedCount > 0 ? "Feed (\(feedCount))" : "Feed", forSegment: 1)
+        tabSeg.setLabel(feedCount > 0 ? "Feed (\(feedCount))" : "Feed", forSegment: 2)
         mFeed.title = "Captured Feed (\(feedCount))"
         feedHeaderLbl.stringValue = wxOn
             ? (feedCount > 0 ? "\(feedCount) video\(feedCount == 1 ? "" : "s") captured from WeChat" : "Listening for WeChat Channels videos…")
             : (feedCount > 0 ? "\(feedCount) captured · Turn Capture ON to download" : "Turn Capture ON to capture WeChat videos")
     }
 
-    // MARK: Actions & Captured Feed
+    // MARK: Actions, Universal Link Paste & Captured Feed
 
     @objc func handleShowPanel() { showWindow() }
 
-    @objc func handleShowFeedTab() {
+    @objc func handleShowLinkTab() {
         tabSeg.selectedSegment = 1
+        updateVisibleTab()
+        showWindow()
+        window.makeFirstResponder(linkTextField)
+    }
+
+    @objc func handleShowFeedTab() {
+        tabSeg.selectedSegment = 2
         updateVisibleTab()
         showWindow()
     }
@@ -2208,11 +2357,225 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func updateVisibleTab() {
-        let showFeed = (tabSeg.selectedSegment == 1)
-        controlView.isHidden = showFeed
-        feedView.isHidden = !showFeed
-        if showFeed {
+        let idx = tabSeg.selectedSegment
+        controlView.isHidden = (idx != 0)
+        linkView.isHidden = (idx != 1)
+        feedView.isHidden = (idx != 2)
+        if idx == 2 {
             rebuildFeedList()
+        }
+    }
+
+    // MARK: Universal Link Paste (Douyin · Xiaohongshu · Bilibili · YouTube)
+
+    @objc func handlePasteIntoLink() {
+        if let str = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines), !str.isEmpty {
+            linkTextField.stringValue = str
+            linkStatusLbl.stringValue = "Link pasted — choose Save Video or Transcribe"
+            linkStatusLbl.textColor = ACCENT_TEAL
+        }
+    }
+
+    @objc func handleClearLinkField() {
+        linkTextField.stringValue = ""
+        linkStatusLbl.stringValue = "Watermark-free · Zero login · Zero ban risk"
+        linkStatusLbl.textColor = .secondaryLabelColor
+        linkProgressTrack.isHidden = true
+    }
+
+    @objc func handleRevealLastLinkFile() {
+        guard let path = linkLastFilePath else { return }
+        let url = URL(fileURLWithPath: path)
+        if FileManager.default.fileExists(atPath: url.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } else {
+            handleOpenVideos()
+        }
+    }
+
+    func setLinkProgress(_ pct: Int?, status: String? = nil, color: NSColor = .secondaryLabelColor) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if let s = status {
+                self.linkStatusLbl.stringValue = s
+                self.linkStatusLbl.textColor = color
+            }
+            if let p = pct {
+                self.linkProgressTrack.isHidden = false
+                let clamped = max(4, min(100, p))
+                let w = self.linkProgressTrack.frame.width * CGFloat(clamped) / 100.0
+                self.linkProgressFill.frame = NSRect(x: 0, y: 0, width: w, height: 4)
+            } else {
+                self.linkProgressTrack.isHidden = true
+            }
+        }
+    }
+
+    func handleLinkAction(andTranscribe: Bool) {
+        let rawInput = linkTextField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if rawInput.isEmpty {
+            // Auto-pull from clipboard if user clicked Save/Transcribe with empty box
+            if let clip = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               clip.contains("http") {
+                linkTextField.stringValue = clip
+                runLinkFetch(rawText: clip, andTranscribe: andTranscribe)
+            } else {
+                setLinkProgress(nil, status: "Paste a video link or share text first.", color: .systemOrange)
+            }
+            return
+        }
+        runLinkFetch(rawText: rawInput, andTranscribe: andTranscribe)
+    }
+
+    func runLinkFetch(rawText: String, andTranscribe: Bool) {
+        stateLock.lock()
+        if linkBusy { stateLock.unlock(); return }
+        linkBusy = true
+        if !andTranscribe { activeDownloadOnlyCount += 1 }
+        stateLock.unlock()
+
+        guard let scriptURL = Bundle.main.url(forResource: "fetch_link", withExtension: "py") else {
+            stateLock.lock()
+            linkBusy = false
+            if !andTranscribe { activeDownloadOnlyCount = max(0, activeDownloadOnlyCount - 1) }
+            stateLock.unlock()
+            setLinkProgress(nil, status: "Missing fetch_link.py in app bundle.", color: .systemRed)
+            return
+        }
+
+        let videosDir = videosDirURL()
+        try? FileManager.default.createDirectory(at: videosDir, withIntermediateDirectories: true)
+        setLinkProgress(6, status: "Resolving link…", color: ACCENT_TEAL)
+
+        downloadQueue.async { [weak self] in
+            guard let self = self else { return }
+            defer {
+                self.stateLock.lock()
+                self.linkBusy = false
+                if !andTranscribe { self.activeDownloadOnlyCount = max(0, self.activeDownloadOnlyCount - 1) }
+                self.stateLock.unlock()
+            }
+
+            let pythonBin = FileManager.default.isExecutableFile(atPath: VENV_PYTHON) ? VENV_PYTHON : "/usr/bin/python3"
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: pythonBin)
+            proc.arguments = [
+                scriptURL.path,
+                rawText,
+                "--out", videosDir.path,
+                "--mode", andTranscribe ? "audio" : "video"
+            ]
+            var env = ProcessInfo.processInfo.environment
+            env["PATH"] = ENV_PATH
+            env["PYTHONUNBUFFERED"] = "1"
+            env["SIPHON_HOME"] = ROOT_PATH
+            proc.environment = env
+
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            proc.standardOutput = outPipe
+            proc.standardError = errPipe
+
+            var resultJSON: [String: Any]? = nil
+            var lineBuf = ""
+            let bufLock = NSLock()
+
+            let processLines: (Data) -> Void = { [weak self] data in
+                guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else { return }
+                bufLock.lock()
+                lineBuf += chunk
+                let parts = lineBuf.components(separatedBy: "\n")
+                lineBuf = parts.last ?? ""
+                let complete = Array(parts.dropLast())
+                bufLock.unlock()
+
+                for line in complete {
+                    let s = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if s.hasPrefix("STATUS:") {
+                        let msg = String(s.dropFirst("STATUS:".count))
+                        self?.setLinkProgress(12, status: msg, color: ACCENT_TEAL)
+                    } else if s.hasPrefix("PROGRESS:") {
+                        if let pct = Int(s.dropFirst("PROGRESS:".count)) {
+                            self?.setLinkProgress(pct, status: "Downloading · \(pct)%", color: ACCENT_TEAL)
+                        }
+                    } else if s.hasPrefix("RESULT:") {
+                        let payload = String(s.dropFirst("RESULT:".count))
+                        if let d = payload.data(using: .utf8),
+                           let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] {
+                            bufLock.lock()
+                            resultJSON = obj
+                            bufLock.unlock()
+                        }
+                    }
+                }
+            }
+
+            outPipe.fileHandleForReading.readabilityHandler = { fh in processLines(fh.availableData) }
+
+            var rc: Int32 = -1
+            if (try? proc.run()) != nil {
+                proc.waitUntilExit()
+                rc = proc.terminationStatus
+            }
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            var tail = outPipe.fileHandleForReading.readDataToEndOfFile()
+            tail.append(Data("\n".utf8))
+            processLines(tail)
+            let errOut = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+
+            bufLock.lock()
+            let parsed = resultJSON
+            bufLock.unlock()
+
+            let ok = (parsed?["ok"] as? Bool) == true && rc == 0
+            if !ok {
+                let errMsg = (parsed?["error"] as? String)
+                    ?? errOut.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\n").last
+                    ?? "Failed to resolve link."
+                self.setLinkProgress(nil, status: "Error: \(errMsg)", color: .systemRed)
+                notify(title: "Siphon · Link Error", subtitle: "Could not fetch link", body: String(errMsg.prefix(120)))
+                return
+            }
+
+            let filePath = (parsed?["file_path"] as? String) ?? ""
+            let title = (parsed?["title"] as? String) ?? URL(fileURLWithPath: filePath).deletingPathExtension().lastPathComponent
+            let author = (parsed?["author"] as? String) ?? ""
+            let platform = ((parsed?["platform"] as? String) ?? "web").capitalized
+            let durSec = (parsed?["duration"] as? NSNumber)?.intValue ?? 0
+
+            if !filePath.isEmpty {
+                self.markSkipAutoTranscribe(path: filePath)
+            }
+
+            var metaParts = [platform]
+            if !author.isEmpty { metaParts.append(author) }
+            let durStr = formatDuration(durSec)
+            if !durStr.isEmpty { metaParts.append(durStr) }
+            let metaLine = metaParts.joined(separator: " · ")
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                self.linkLastFilePath = filePath
+                self.linkResultTitleLbl.stringValue = title
+                self.linkResultMetaLbl.stringValue = metaLine
+                self.linkResultCard.isHidden = false
+            }
+
+            if andTranscribe && !filePath.isEmpty {
+                self.setLinkProgress(100, status: "Transcribing \(title.prefix(24))…", color: ACCENT_GOLD)
+                let fileURL = URL(fileURLWithPath: filePath)
+                self.workerQueue.async { [weak self] in
+                    self?.transcribeFile(fileURL)
+                    self?.setLinkProgress(nil, status: "Done · Transcript saved & copied", color: ACCENT_TEAL)
+                }
+            } else {
+                self.setLinkProgress(nil, status: "Saved to \(abbreviatePath(videosDir.path))", color: ACCENT_TEAL)
+                notify(
+                    title: "Siphon · \(platform) Saved",
+                    subtitle: String(title.prefix(45)),
+                    body: "Saved to \(abbreviatePath(videosDir.path))"
+                )
+            }
         }
     }
 
@@ -2305,7 +2668,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
 
-        let dlDir = downloadDirURL().path
+        let dlDir = videosDirURL().path
         try? FileManager.default.createDirectory(atPath: dlDir, withIntermediateDirectories: true)
 
         updateVideoState(id: videoId, state: .starting)
@@ -2553,27 +2916,27 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc func handleChooseDownloadDir() {
         let panel = NSOpenPanel()
-        panel.title = "Choose Default Download Folder"
+        panel.title = "Choose Output Folder (Videos/ + Transcripts/)"
         panel.prompt = "Select Folder"
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
         panel.allowsMultipleSelection = false
-        panel.directoryURL = downloadDirURL()
+        panel.directoryURL = outputRootURL()
         NSApp.activate(ignoringOtherApps: true)
         if panel.runModal() == .OK, let url = panel.url {
             settings.download_dir = url.path
-            try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            try? FileManager.default.createDirectory(at: videosDirURL(), withIntermediateDirectories: true)
+            try? FileManager.default.createDirectory(at: transcriptsDirURL(), withIntermediateDirectories: true)
             saveSettings()
             syncWxConfigAndHook()
             seedSeenFiles()
             refreshUI()
             notify(
-                title: "Siphon · Download Folder",
+                title: "Siphon · Output Folder Updated",
                 subtitle: abbreviatePath(url.path),
-                body: isWxRunning() ? "Applying to Capture now…" : "New videos will save here."
+                body: isWxRunning() ? "Videos/ & Transcripts/ synced · Restarting Capture…" : "Videos/ & Transcripts/ will save here."
             )
-            // If Capture is active, cleanly restart wx_video_download so the in-WeChat button also uses the new folder
             if isWxRunning() {
                 wxQueue.async { [weak self] in
                     self?.stopWxSync()
@@ -2583,8 +2946,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    @objc func handleOpenDownloads() {
-        let url = downloadDirURL()
+    @objc func handleOpenOutputRoot() {
+        let url = outputRootURL()
+        try? FileManager.default.createDirectory(at: videosDirURL(), withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: transcriptsDirURL(), withIntermediateDirectories: true)
+        NSWorkspace.shared.open(url)
+    }
+
+    @objc func handleOpenVideos() {
+        let url = videosDirURL()
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         NSWorkspace.shared.open(url)
     }
@@ -2715,8 +3085,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc func handleCopyLatest() {
+        let tDir = transcriptsDirURL()
         guard let files = try? FileManager.default.contentsOfDirectory(
-            at: OUT_URL,
+            at: tDir,
             includingPropertiesForKeys: [.contentModificationDateKey]
         ) else { return }
         let txts = files.filter { $0.pathExtension.lowercased() == "txt" }
@@ -2728,14 +3099,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let latest = txts.first,
               let text = try? String(contentsOf: latest, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
               !text.isEmpty else {
-            notify(title: "Siphon", subtitle: "No transcripts yet", body: "Capture a video or choose a local file first.")
+            notify(title: "Siphon", subtitle: "No transcripts yet", body: "Capture a video, paste a link, or choose a local file first.")
             return
         }
         copyToClipboard(text)
         notify(title: "Siphon · Copied", subtitle: String(latest.lastPathComponent.prefix(45)), body: "\(text.count) chars on clipboard.")
     }
 
-    @objc func handleOpenTranscripts() { NSWorkspace.shared.open(OUT_URL) }
+    @objc func handleOpenTranscripts() {
+        let url = transcriptsDirURL()
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(url)
+    }
     @objc func handleOpenInbox() { NSWorkspace.shared.open(INBOX_URL) }
 
     @objc func handleQuit() {
@@ -2929,7 +3304,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         var foldersToScan: [URL] = [INBOX_URL]
         if !dlOnlyInFlight {
-            let dlURL = downloadDirURL()
+            let dlURL = videosDirURL()
             if dlURL.standardizedFileURL.path != INBOX_URL.standardizedFileURL.path {
                 foldersToScan.append(dlURL)
             }
@@ -3014,12 +3389,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let stem = mediaURL.deletingPathExtension().lastPathComponent
         let autoCtx = stem.replacingOccurrences(of: "_", with: " ").replacingOccurrences(of: "-", with: " ")
 
+        let tDir = transcriptsDirURL()
+        try? FileManager.default.createDirectory(at: tDir, withIntermediateDirectories: true)
+
         var args = [
             mediaURL.path,
             "--model", modelRepo,
             "--language", "Chinese",
             "--context", autoCtx,
-            "-o", OUT_URL.path,
+            "-o", tDir.path,
             "-f", withSrt ? "all" : "txt",
             "--verbose",
             "--no-progress"
@@ -3097,7 +3475,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         stateLock.unlock()
         Thread.sleep(forTimeInterval: 0.35)
 
-        let txtURL = OUT_URL.appendingPathComponent(stem + ".txt")
+        let txtURL = tDir.appendingPathComponent(stem + ".txt")
         if let text = try? String(contentsOf: txtURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines) {
             if autoCopy && !text.isEmpty { copyToClipboard(text) }
             let rtf = (dur != nil && elapsed > 0) ? String(format: " · %.1fx", dur! / elapsed) : ""
@@ -3231,12 +3609,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
 
-        try? FileManager.default.createDirectory(at: OUT_URL, withIntermediateDirectories: true)
-        let txtURL = OUT_URL.appendingPathComponent(stem + ".txt")
+        let tDir = transcriptsDirURL()
+        try? FileManager.default.createDirectory(at: tDir, withIntermediateDirectories: true)
+        let txtURL = tDir.appendingPathComponent(stem + ".txt")
         try? finalText.write(to: txtURL, atomically: true, encoding: .utf8)
 
         if withSrt && !allSrtBlocks.isEmpty {
-            let srtURL = OUT_URL.appendingPathComponent(stem + ".srt")
+            let srtURL = tDir.appendingPathComponent(stem + ".srt")
             try? allSrtBlocks.joined(separator: "\n\n").write(to: srtURL, atomically: true, encoding: .utf8)
         }
 

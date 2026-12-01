@@ -13,7 +13,8 @@
 - **Dual-option, zero-ban-risk WeChat Channels capture:** Runs [`wx_channels_download`](https://github.com/ltaoo/wx_channels_download) locally with a **unique, private per-machine Root CA** (`LocalWeChatProxyCA`) generated on your Mac. No WeChat cookies, logins, or unofficial APIs are touched — giving you **both** ways to save videos:
   1. **Inside WeChat Desktop:** Click the injected **Download** button right in the Channels video player.
   2. **Inside Siphon's `Feed` tab:** Every video you open in WeChat Channels passively appears in Siphon with one-click **Save** (video only) or **Transcribe** (download + MLX ASR) and live progress.
-- **Configurable default download folder:** Defaults to `~/Downloads/Siphon` on first install and can be changed anytime inside Siphon (**Save To → Change…** or Menu Bar → **Change Download Folder…**). Both in-WeChat and in-Siphon downloads automatically save there.
+- **Universal Link Paste (`Link` tab):** Paste any URL or raw Chinese share text from **Douyin** (watermark-free 1080p MP4 via anonymous logged-out Chrome — zero cookies, zero ban risk), **Xiaohongshu**, **Bilibili**, or **YouTube** (`yt-dlp`) to **Save Video** or **Transcribe** in one click.
+- **Unified configurable output folder:** Defaults to `~/Downloads/Siphon/` containing `Videos/` (all downloaded media) and `Transcripts/` (all `.txt`, `.srt`, `.vtt`, `.json` outputs). Change it anytime from **Save To → Change…** inside Siphon and both move together cleanly; internal engine files stay separate in `~/Siphon/`.
 - **Fast local Apple Silicon transcription (MLX) OR External Cloud API:**
   - **Local MLX (`1.7B` / `0.6B`):** Runs `mlx-qwen3-asr` on the Metal GPU at $0 (`Qwen3-ASR-1.7B` ~12× real-time, `Qwen3-ASR-0.6B` ~25× real-time).
   - **External Cloud API (`API` + gear icon):** Configure your own OpenAI-compatible endpoint (OpenAI `gpt-4o-mini-transcribe` / `gpt-4o-transcribe`, Groq `whisper-large-v3-turbo`, SiliconFlow `SenseVoiceSmall`, self-hosted Whisper/vLLM) or **Google Gemini** (`gemini-2.5-flash`). Audio is automatically compressed to lightweight 16 kHz mono MP3 (and auto-chunked for long recordings); your API key is stored locally in `~/Siphon/.api_key` (`chmod 600`), never in `settings.json` or Git.
@@ -32,13 +33,13 @@
 - **Mac:** Apple Silicon (M1 / M2 / M3 / M4) running **macOS 14.0+**
 - **WeChat Desktop** (`/Applications/WeChat.app`) — only required for WeChat Channels capture (local file transcription works without it)
 - **Xcode Command Line Tools** (`swiftc`, `openssl`, `curl`)
-- **Homebrew** packages: `ffmpeg` (includes `ffprobe`) and `uv`
+- **Homebrew** packages: `ffmpeg` (includes `ffprobe`), `yt-dlp`, and `uv`
 
 Install prerequisites if you don't already have them:
 
 ```bash
 xcode-select --install
-brew install ffmpeg uv
+brew install ffmpeg yt-dlp uv
 ```
 
 ---
@@ -142,6 +143,7 @@ Source code stays in this repo; all runtime data, private keys, and outputs live
 | `build_app.sh` | Compiles, signs, and registers `/Applications/Siphon.app` |
 | `config/wx_channels.example.yaml` | Safe config template for `wx_channels_download` |
 | `config/siphon_feed_hook.js` | Passive `WXU.onFeed` bridge forwarding opened videos to `127.0.0.1:2024` |
+| `scripts/fetch_link.py` | Universal link resolver (Douyin, Xiaohongshu, Bilibili, YouTube) |
 | `scripts/watch_transcribe.py` | Headless CLI folder watcher |
 | `scripts/render_icon.swift` | Pure CoreGraphics generator for `assets/siphon_icon.png` |
 | `assets/siphon_icon.png` & `SiphonIcon.icns` | App icon artwork and multi-resolution macOS icon bundle |

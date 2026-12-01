@@ -17,8 +17,9 @@ import time
 from pathlib import Path
 
 SIPHON_HOME = Path(os.environ.get("SIPHON_HOME", Path.home() / "Siphon")).expanduser()
-INBOX_DIR = SIPHON_HOME / "inbox"
-OUT_DIR = SIPHON_HOME / "transcripts"
+OUTPUT_DIR = Path(os.environ.get("SIPHON_OUTPUT_DIR", Path.home() / "Downloads" / "Siphon")).expanduser()
+INBOX_DIR = OUTPUT_DIR / "Videos"
+OUT_DIR = OUTPUT_DIR / "Transcripts"
 ASR_BIN = SIPHON_HOME / ".venv" / "bin" / "mlx-qwen3-asr"
 MEDIA_EXTS = {".mp4", ".m4a", ".mov", ".mkv", ".webm", ".mp3", ".wav", ".aac", ".flv"}
 
