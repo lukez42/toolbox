@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
 """
-Universal multi-platform video, audio, image/carousel & official-caption fetcher for Siphon.
+Universal multi-platform media, caption, hashtag & official-subtitle bundler for Siphon.
+Every post or video link is saved into its own clean bundle folder:
+  <out_root>/<Title>/
+    ├── <Title>.mp4  (or 01.jpg, 02.jpg, ... for photo carousels)
+    ├── post.md      (Title, Author, Platform, URL, Date, Stats, Full Caption, #Hashtags)
+    ├── metadata.json (Structured metadata for downstream AI workflows)
+    └── transcript.txt / .srt / .vtt (when official captions or ASR transcription runs)
+
 Supports raw share text or URLs from:
   - Douyin (v.douyin.com / douyin.com) — watermark-free MP4 & photo carousels
   - RedNote / Xiaohongshu (rednote.com / xiaohongshu.com / xhslink.com) — MP4 & photo carousels
-  - Bilibili (b23.tv / bilibili.com, including /en/video/) — full H.264+AAC MP4 or audio
-  - YouTube & 1000+ other sites — official manual captions fast-path, preferred-language audio/MP4
+  - Bilibili (b23.tv / bilibili.com, including /en/video/) — chunked 1080p H.264+AAC MP4 or audio
+  - YouTube & 1000+ other sites — official manual captions fast-path, localized title & audio/MP4
   - Direct image URLs (.jpg/.png/.webp/.gif)
 
 Streams status lines to stdout for live GUI progress:
@@ -17,6 +24,7 @@ Streams status lines to stdout for live GUI progress:
 from __future__ import annotations
 
 import argparse
+import datetime
 import glob
 import html as html_lib
 import json
@@ -35,6 +43,8 @@ URL_RE = re.compile(r"(?:https?://|www\.)[^\s<>\"'\]）】》]+")
 YOUTUBE_ID_RE = re.compile(r"(?:youtu\.be/|youtube\.com/(?:watch\?.*?v=|shorts/|embed/|live/))([A-Za-z0-9_-]{11})")
 BILI_LANG_RE = re.compile(r"(https?://(?:www\.|m\.)?bilibili\.com)/[a-z]{2}(?:-[A-Za-z]+)?(/video/)")
 DIRECT_IMAGE_EXT_RE = re.compile(r"\.(jpe?g|png|webp|gif|heic|bmp)(?:[?#].*)?$", re.I)
+HASHTAG_RE = re.compile(r"#([^#@\s\[\]【】()（）,，。!！?？;；:：/\\|]+)")
+XHS_TOPIC_RE = re.compile(r"#([^#\[]+?)\[话题\]#")
 VTT_TS_RE = re.compile(
     r"^(?:(\d{1,2}):)?(\d{2}):(\d{2})[.,](\d{3})\s*-->\s*(?:(\d{1,2}):)?(\d{2}):(\d{2})[.,](\d{3})"
 )
@@ -64,7 +74,6 @@ def extract_url(raw_text: str) -> str | None:
     url = m.group(0).rstrip(".,;:!?，。；：！？")
     if url.startswith("www."):
         url = "https://" + url
-    # Normalize Bilibili localized URLs (e.g. bilibili.com/en/video/BV... -> bilibili.com/video/BV...)
     url = BILI_LANG_RE.sub(r"\1\2", url)
     return url
 
@@ -156,32 +165,158 @@ def find_chromium_executable() -> str | None:
     return None
 
 
-def unique_path(out_dir: Path, stem: str, ext: str) -> Path:
-    out_dir.mkdir(parents=True, exist_ok=True)
-    base = out_dir / f"{stem}.{ext}"
-    if not base.exists():
-        return base
-    for i in range(2, 100):
-        cand = out_dir / f"{stem}_{i}.{ext}"
-        if not cand.exists():
-            return cand
-    return out_dir / f"{stem}_{os.getpid()}.{ext}"
+def bundle_dir_for(out_root: Path, title: str, fallback: str = "post") -> Path:
+    """Returns a deterministic per-post bundle folder <out_root>/<Sanitized Title>/ so
+    Save Media + Transcribe on the same post bundle all assets cleanly in one folder."""
+    stem = sanitize_filename(title, fallback=fallback)
+    folder = out_root / stem
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
 
 
-def unique_dir(parent: Path, name: str) -> Path:
-    parent.mkdir(parents=True, exist_ok=True)
-    base = parent / name
-    if not base.exists():
-        base.mkdir(parents=True, exist_ok=True)
-        return base
-    for i in range(2, 100):
-        cand = parent / f"{name}_{i}"
-        if not cand.exists():
-            cand.mkdir(parents=True, exist_ok=True)
-            return cand
-    cand = parent / f"{name}_{os.getpid()}"
-    cand.mkdir(parents=True, exist_ok=True)
-    return cand
+def clean_caption_and_hashtags(raw_desc: str, extra_tags: list[str] | None = None) -> tuple[str, list[str]]:
+    """Normalizes platform topic syntax (e.g. RedNote '#tag[话题]#') and extracts deduplicated #hashtags."""
+    text = (raw_desc or "").replace("\r\n", "\n").replace("\r", "\n")
+    found: list[str] = []
+    seen_low: set[str] = set()
+
+    def add_tag(raw_tag: str) -> None:
+        t = raw_tag.strip().lstrip("#").strip()
+        if not t or len(t) > 60:
+            return
+        key = t.lower()
+        if key not in seen_low:
+            seen_low.add(key)
+            found.append(f"#{t}")
+
+    # Replace RedNote #topic[话题]# with clean #topic
+    def _xhs_repl(m: re.Match[str]) -> str:
+        tag = m.group(1).strip()
+        add_tag(tag)
+        return f"#{tag}"
+
+    text = XHS_TOPIC_RE.sub(_xhs_repl, text)
+    for m in HASHTAG_RE.finditer(text):
+        add_tag(m.group(1))
+    for t in (extra_tags or []):
+        if isinstance(t, str):
+            add_tag(t)
+
+    return text.strip(), found
+
+
+def format_timestamp(ts: Any) -> str:
+    if not ts:
+        return ""
+    if isinstance(ts, str):
+        s = ts.strip()
+        if re.fullmatch(r"\d{8}", s):
+            return f"{s[:4]}-{s[4:6]}-{s[6:8]}"
+        return s
+    try:
+        v = float(ts)
+        if v > 1e12:
+            v = v / 1000.0
+        if v > 1e8:
+            return datetime.datetime.fromtimestamp(v).strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        pass
+    return ""
+
+
+def write_post_bundle_meta(
+    bundle_dir: Path,
+    *,
+    platform: str,
+    url: str,
+    title: str,
+    original_title: str = "",
+    author: str = "",
+    caption: str = "",
+    hashtags: list[str] | None = None,
+    published_at: str = "",
+    duration_sec: int = 0,
+    stats: dict[str, Any] | None = None,
+    media_type: str = "",
+    media_files: list[str] | None = None,
+    transcript_file: str = "",
+) -> tuple[Path, Path]:
+    """Writes human-readable `post.md` and structured `metadata.json` into the post's bundle folder,
+    merging cleanly with any existing `metadata.json` (e.g. when Transcribe runs after Save Media)."""
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    meta_path = bundle_dir / "metadata.json"
+    existing: dict[str, Any] = {}
+    if meta_path.exists():
+        try:
+            existing = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            existing = {}
+
+    merged_files: list[str] = list(existing.get("media_files") or [])
+    for f in (media_files or []):
+        if f and f not in merged_files:
+            merged_files.append(f)
+
+    clean_tags = hashtags if hashtags is not None else list(existing.get("hashtags") or [])
+    clean_stats = {k: v for k, v in (stats or {}).items() if v not in (None, "", 0)}
+    if not clean_stats and isinstance(existing.get("stats"), dict):
+        clean_stats = existing["stats"]
+
+    final_caption = caption.strip() if caption.strip() else (existing.get("caption") or "")
+    final_transcript = transcript_file or (existing.get("transcript_file") or "")
+    final_published = published_at or (existing.get("published_at") or "")
+    final_orig_title = original_title or (existing.get("original_title") or "")
+    if final_orig_title == title:
+        final_orig_title = ""
+
+    meta: dict[str, Any] = {
+        "platform": platform,
+        "url": url or existing.get("url") or "",
+        "title": title or existing.get("title") or bundle_dir.name,
+        "original_title": final_orig_title,
+        "author": author or existing.get("author") or "",
+        "published_at": final_published,
+        "duration_sec": duration_sec or existing.get("duration_sec") or 0,
+        "media_type": media_type or existing.get("media_type") or "",
+        "caption": final_caption,
+        "hashtags": clean_tags,
+        "stats": clean_stats,
+        "media_files": merged_files,
+        "transcript_file": final_transcript,
+        "saved_at": datetime.datetime.now().isoformat(timespec="seconds"),
+    }
+    meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    # Build clean human-readable post.md
+    md_lines: list[str] = [f"# {meta['title']}", ""]
+    if meta["original_title"]:
+        md_lines.append(f"- **Original Title:** {meta['original_title']}")
+    if meta["author"]:
+        md_lines.append(f"- **Author:** {meta['author']}")
+    md_lines.append(f"- **Platform:** {platform.capitalize()}")
+    if meta["url"]:
+        md_lines.append(f"- **Source:** {meta['url']}")
+    if meta["published_at"]:
+        md_lines.append(f"- **Published:** {meta['published_at']}")
+    if meta["duration_sec"]:
+        m, s = divmod(int(meta["duration_sec"]), 60)
+        h, m = divmod(m, 60)
+        dur_str = f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+        md_lines.append(f"- **Duration:** {dur_str}")
+    if clean_stats:
+        stat_bits = [f"{k.replace('_', ' ').title()}: {v}" for k, v in clean_stats.items()]
+        md_lines.append(f"- **Stats:** {' · '.join(stat_bits)}")
+    if clean_tags:
+        md_lines.append(f"- **Hashtags:** {' '.join(clean_tags)}")
+    if merged_files:
+        md_lines.append(f"- **Files:** {', '.join(merged_files)}")
+
+    if final_caption:
+        md_lines.extend(["", "## Caption / Description", "", final_caption])
+
+    md_path = bundle_dir / "post.md"
+    md_path.write_text("\n".join(md_lines).strip() + "\n", encoding="utf-8")
+    return md_path, meta_path
 
 
 def detect_image_ext(data: bytes, content_type: str = "", url: str = "") -> str:
@@ -209,7 +344,6 @@ def detect_image_ext(data: bytes, content_type: str = "", url: str = "") -> str:
 
 
 def convert_webp_to_jpg_if_possible(webp_path: Path) -> Path:
-    """Converts WebP images to universally compatible high-quality JPG via ffmpeg when available."""
     ffmpeg = find_bin("ffmpeg")
     if not os.path.isfile(ffmpeg):
         return webp_path
@@ -228,13 +362,12 @@ def convert_webp_to_jpg_if_possible(webp_path: Path) -> Path:
     return webp_path
 
 
-def download_image_carousel(
+def download_images_into_bundle(
     image_urls: list[str],
-    images_dir: Path,
-    title: str,
+    bundle_dir: Path,
     headers: dict[str, str],
-) -> tuple[Path, int]:
-    """Downloads 1 or more images into Images/<Title>.jpg (single) or Images/<Title>/01.jpg... (album)."""
+) -> list[str]:
+    """Downloads all images into <bundle_dir>/01.jpg, 02.jpg, ... (converting WebP -> JPG)."""
     clean_urls: list[str] = []
     seen: set[str] = set()
     for u in image_urls:
@@ -249,49 +382,29 @@ def download_image_carousel(
 
     total = len(clean_urls)
     emit("STATUS", f"Downloading {total} image{'s' if total > 1 else ''}…")
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    saved_names: list[str] = []
 
-    if total == 1:
-        data, ctype = http_get_bytes(clean_urls[0], headers=headers, timeout=30)
-        ext = detect_image_ext(data, ctype, clean_urls[0])
-        dest = unique_path(images_dir, title, ext)
-        dest.write_bytes(data)
-        if ext == "webp":
-            dest = convert_webp_to_jpg_if_possible(dest)
-        emit("PROGRESS", 100)
-        return dest, 1
-
-    album_dir = unique_dir(images_dir, title)
-    saved = 0
     for idx, img_url in enumerate(clean_urls, start=1):
         try:
             data, ctype = http_get_bytes(img_url, headers=headers, timeout=30)
             if len(data) < 256:
                 continue
             ext = detect_image_ext(data, ctype, img_url)
-            dest = album_dir / f"{idx:02d}.{ext}"
+            dest = bundle_dir / f"{idx:02d}.{ext}"
             dest.write_bytes(data)
             if ext == "webp":
-                convert_webp_to_jpg_if_possible(dest)
-            saved += 1
+                dest = convert_webp_to_jpg_if_possible(dest)
+            saved_names.append(dest.name)
         except Exception:
             continue
         pct = min(99, max(5, int(idx * 100 / total)))
         emit("PROGRESS", pct)
 
-    if saved == 0:
-        shutil.rmtree(album_dir, ignore_errors=True)
-        raise RuntimeError("Failed to download images from carousel.")
+    if not saved_names:
+        raise RuntimeError("Failed to download images from post.")
     emit("PROGRESS", 100)
-    return album_dir, saved
-
-
-def save_caption_transcript(transcripts_dir: Path, title: str, caption: str) -> Path | None:
-    text = (caption or "").strip()
-    if not text:
-        return None
-    dest = unique_path(transcripts_dir, title, "txt")
-    dest.write_text(text + "\n", encoding="utf-8")
-    return dest
+    return saved_names
 
 
 def download_stream(url: str, dest: Path, headers: dict[str, str]) -> Path:
@@ -345,7 +458,7 @@ def launch_persistent_stealth_context(p):
     return ctx
 
 
-# MARK: - Official Subtitles Fast-Path (YouTube & yt-dlp sites)
+# MARK: - Official Subtitles Fast-Path (YouTube)
 
 def match_official_sub_lang(subtitles: dict[str, Any], preferred_lang: str, video_lang: str = "") -> str | None:
     """Matches preferred language against OFFICIAL manual `subtitles` ONLY (never automatic_captions)."""
@@ -356,8 +469,7 @@ def match_official_sub_lang(subtitles: dict[str, Any], preferred_lang: str, vide
 
     pref = preferred_lang.strip().lower()
     if pref == "en":
-        candidates = ["en", "en-us", "en-gb", "en-orig", "en-ca", "en-au"]
-        for c in candidates:
+        for c in ("en", "en-us", "en-gb", "en-orig", "en-ca", "en-au"):
             if c in low_map:
                 return low_map[c]
         for k in keys:
@@ -366,8 +478,7 @@ def match_official_sub_lang(subtitles: dict[str, Any], preferred_lang: str, vide
         return None
 
     if pref == "zh":
-        candidates = ["zh-hans", "zh-cn", "zh", "zh-sg", "zh-hant", "zh-tw", "zh-hk"]
-        for c in candidates:
+        for c in ("zh-hans", "zh-cn", "zh", "zh-sg", "zh-hant", "zh-tw", "zh-hk"):
             if c in low_map:
                 return low_map[c]
         for k in keys:
@@ -375,7 +486,6 @@ def match_official_sub_lang(subtitles: dict[str, Any], preferred_lang: str, vide
                 return k
         return None
 
-    # Original mode: match video's native language if present
     vlang = (video_lang or "").strip().lower()
     if vlang:
         if vlang in low_map:
@@ -397,7 +507,6 @@ def clean_vtt_text(raw: str) -> str:
 
 
 def parse_vtt_cues(vtt_content: str) -> list[tuple[str, str, str]]:
-    """Parses VTT into [(start_srt, end_srt, clean_text)] with duplicate-line collapsing."""
     cues: list[tuple[str, str, str]] = []
     lines = vtt_content.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     i = 0
@@ -430,10 +539,10 @@ def parse_vtt_cues(vtt_content: str) -> list[tuple[str, str, str]]:
 def try_fetch_official_captions(
     url: str,
     platform: str,
-    transcripts_dir: Path,
+    out_root: Path,
     preferred_lang: str,
 ) -> dict[str, Any] | None:
-    """Fast-path: if official (creator-uploaded) captions exist for preferred_lang, download directly."""
+    """Fast-path: downloads official creator-uploaded YouTube captions + post metadata into the bundle folder."""
     ytdlp = find_bin("yt-dlp")
     emit("STATUS", "Checking official captions…")
     emit("PROGRESS", 18)
@@ -469,7 +578,6 @@ def try_fetch_official_captions(
     if not isinstance(tracks, list) or not tracks:
         return None
 
-    # Try VTT first, fallback SRT (with 1 retry on transient YouTube timedtext hiccups)
     candidates: list[dict[str, Any]] = []
     for ext_pref in ("vtt", "srt"):
         for t in tracks:
@@ -504,33 +612,31 @@ def try_fetch_official_captions(
     if platform == "youtube" and lang_code in ("en", "zh"):
         localized_title = fetch_youtube_localized_title(url, lang_code)
 
-    raw_title = localized_title or info.get("title") or "transcript"
-    stem = sanitize_filename(raw_title, fallback="transcript")
+    orig_title = info.get("title") or ""
+    display_title = localized_title or orig_title or "youtube_video"
     author = info.get("uploader") or info.get("channel") or ""
     duration_sec = int(float(info.get("duration") or 0))
+    caption, hashtags = clean_caption_and_hashtags(info.get("description") or "", info.get("tags") or [])
+    stats = {
+        "views": info.get("view_count"),
+        "likes": info.get("like_count"),
+        "comments": info.get("comment_count"),
+    }
 
-    transcripts_dir.mkdir(parents=True, exist_ok=True)
-    txt_path = unique_path(transcripts_dir, stem, "txt")
-    base_stem = txt_path.stem
-    srt_path = transcripts_dir / f"{base_stem}.srt"
-    vtt_path = transcripts_dir / f"{base_stem}.vtt"
+    bundle_dir = bundle_dir_for(out_root, display_title, fallback="youtube_video")
+    txt_path = bundle_dir / "transcript.txt"
+    srt_path = bundle_dir / "transcript.srt"
+    vtt_path = bundle_dir / "transcript.vtt"
 
-    # Build clean full text (deduplicated)
     plain_lines: list[str] = []
     for _, _, text in cues:
         if not plain_lines or plain_lines[-1] != text:
             plain_lines.append(text)
-    full_text = "\n".join(plain_lines).strip() + "\n"
-    txt_path.write_text(full_text, encoding="utf-8")
+    txt_path.write_text("\n".join(plain_lines).strip() + "\n", encoding="utf-8")
 
-    # Build SRT
-    srt_blocks = [
-        f"{idx}\n{st} --> {en}\n{txt}\n"
-        for idx, (st, en, txt) in enumerate(cues, start=1)
-    ]
+    srt_blocks = [f"{idx}\n{st} --> {en}\n{txt}\n" for idx, (st, en, txt) in enumerate(cues, start=1)]
     srt_path.write_text("\n".join(srt_blocks), encoding="utf-8")
 
-    # Save VTT
     if raw_text.lstrip().startswith("WEBVTT"):
         vtt_path.write_text(raw_text, encoding="utf-8")
     else:
@@ -540,6 +646,22 @@ def try_fetch_official_captions(
         ]
         vtt_path.write_text("\n".join(vtt_blocks), encoding="utf-8")
 
+    write_post_bundle_meta(
+        bundle_dir,
+        platform=platform,
+        url=url,
+        title=display_title,
+        original_title=orig_title,
+        author=author,
+        caption=caption,
+        hashtags=hashtags,
+        published_at=format_timestamp(info.get("upload_date")),
+        duration_sec=duration_sec,
+        stats=stats,
+        media_type="captions",
+        transcript_file=txt_path.name,
+    )
+
     emit("PROGRESS", 100)
     return {
         "ok": True,
@@ -547,9 +669,11 @@ def try_fetch_official_captions(
         "media_type": "captions",
         "used_official_subs": True,
         "sub_lang": matched_key,
-        "title": raw_title,
+        "title": display_title,
         "author": author,
         "duration": duration_sec,
+        "hashtag_count": len(hashtags),
+        "bundle_dir": str(bundle_dir),
         "file_path": str(txt_path),
         "transcript_path": str(txt_path),
     }
@@ -557,23 +681,34 @@ def try_fetch_official_captions(
 
 # MARK: - Platform Fetchers
 
-def fetch_direct_image(url: str, images_dir: Path) -> dict[str, Any]:
+def fetch_direct_image(url: str, out_root: Path) -> dict[str, Any]:
     parsed = urllib.parse.urlparse(url)
     stem = sanitize_filename(Path(parsed.path).stem, fallback="image")
-    dest, count = download_image_carousel([url], images_dir, stem, {"User-Agent": DEFAULT_UA})
+    bundle_dir = bundle_dir_for(out_root, stem, fallback="image")
+    saved_names = download_images_into_bundle([url], bundle_dir, {"User-Agent": DEFAULT_UA})
+    write_post_bundle_meta(
+        bundle_dir,
+        platform="image",
+        url=url,
+        title=stem,
+        author=parsed.netloc,
+        media_type="images",
+        media_files=saved_names,
+    )
     return {
         "ok": True,
         "platform": "image",
         "media_type": "images",
-        "image_count": count,
+        "image_count": len(saved_names),
         "title": stem,
         "author": parsed.netloc,
         "duration": 0,
-        "file_path": str(dest),
+        "bundle_dir": str(bundle_dir),
+        "file_path": str(bundle_dir),
     }
 
 
-def fetch_douyin(url: str, out_dir: Path, images_dir: Path, transcripts_dir: Path, mode: str) -> dict[str, Any]:
+def fetch_douyin(url: str, out_root: Path, mode: str) -> dict[str, Any]:
     emit("STATUS", "Resolving Douyin anonymously…")
     from playwright.sync_api import sync_playwright
 
@@ -617,11 +752,27 @@ def fetch_douyin(url: str, out_dir: Path, images_dir: Path, transcripts_dir: Pat
         raise RuntimeError("Could not resolve Douyin post (link may be expired or private).")
 
     raw_desc = (detail_data.get("desc") or "").strip()
-    title = sanitize_filename(raw_desc, fallback="douyin_media")
+    extra_tags = [
+        te.get("hashtag_name", "")
+        for te in (detail_data.get("text_extra") or [])
+        if isinstance(te, dict) and te.get("hashtag_name")
+    ]
+    caption, hashtags = clean_caption_and_hashtags(raw_desc, extra_tags)
+    title_seed = re.split(r"[\n#]", caption)[0].strip() or caption or "douyin_post"
+    title = sanitize_filename(title_seed, fallback="douyin_post")
     author = (detail_data.get("author") or {}).get("nickname") or ""
+    stat_raw = detail_data.get("statistics") or {}
+    stats = {
+        "likes": stat_raw.get("digg_count"),
+        "comments": stat_raw.get("comment_count"),
+        "collects": stat_raw.get("collect_count"),
+        "shares": stat_raw.get("share_count"),
+    }
+    published_at = format_timestamp(detail_data.get("create_time"))
     headers = {"User-Agent": DEFAULT_UA, "Referer": "https://www.douyin.com/"}
+    bundle_dir = bundle_dir_for(out_root, title, fallback="douyin_post")
 
-    # Check if this Douyin post is a photo carousel (aweme_type == 68 or non-empty images[])
+    # Photo carousel
     images_arr = detail_data.get("images") or []
     if isinstance(images_arr, list) and len(images_arr) > 0:
         img_urls: list[str] = []
@@ -629,30 +780,41 @@ def fetch_douyin(url: str, out_dir: Path, images_dir: Path, transcripts_dir: Pat
             if not isinstance(item, dict):
                 continue
             ulist = item.get("url_list") or []
-            # Prefer non-webp / jpeg URL if listed
             chosen = next((u for u in ulist if ".jpeg" in u.lower() or ".jpg" in u.lower() or ".png" in u.lower()), None)
             if not chosen and ulist:
                 chosen = ulist[0]
             if chosen:
                 img_urls.append(chosen)
         if img_urls:
-            saved_path, count = download_image_carousel(img_urls, images_dir, title, headers)
-            res: dict[str, Any] = {
+            saved_names = download_images_into_bundle(img_urls, bundle_dir, headers)
+            md_path, _ = write_post_bundle_meta(
+                bundle_dir,
+                platform="douyin",
+                url=url,
+                title=title,
+                author=author,
+                caption=caption,
+                hashtags=hashtags,
+                published_at=published_at,
+                stats=stats,
+                media_type="images",
+                media_files=saved_names,
+            )
+            return {
                 "ok": True,
                 "platform": "douyin",
                 "media_type": "images",
-                "image_count": count,
+                "image_count": len(saved_names),
+                "hashtag_count": len(hashtags),
                 "title": title,
                 "author": author,
                 "duration": 0,
-                "file_path": str(saved_path),
+                "bundle_dir": str(bundle_dir),
+                "file_path": str(bundle_dir),
+                "post_md_path": str(md_path),
             }
-            if mode == "audio" and raw_desc:
-                tpath = save_caption_transcript(transcripts_dir, title, raw_desc)
-                if tpath:
-                    res["transcript_path"] = str(tpath)
-            return res
 
+    # Video
     video = detail_data.get("video") or {}
     dur_ms = video.get("duration") or 0
     duration_sec = int(dur_ms / 1000) if dur_ms > 1000 else int(dur_ms)
@@ -672,7 +834,7 @@ def fetch_douyin(url: str, out_dir: Path, images_dir: Path, transcripts_dir: Pat
         raise RuntimeError("No downloadable Douyin video or images found.")
 
     emit("STATUS", f"Downloading {title[:32]}…")
-    dest = unique_path(out_dir, title, "mp4")
+    dest = bundle_dir / f"{title}.mp4"
     last_err: Exception | None = None
     for cand_url in video_urls[:5]:
         try:
@@ -684,24 +846,36 @@ def fetch_douyin(url: str, out_dir: Path, images_dir: Path, transcripts_dir: Pat
     if last_err is not None:
         raise RuntimeError(f"Douyin download failed: {last_err}")
 
+    md_path, _ = write_post_bundle_meta(
+        bundle_dir,
+        platform="douyin",
+        url=url,
+        title=title,
+        author=author,
+        caption=caption,
+        hashtags=hashtags,
+        published_at=published_at,
+        duration_sec=duration_sec,
+        stats=stats,
+        media_type="video",
+        media_files=[dest.name],
+    )
+
     return {
         "ok": True,
         "platform": "douyin",
         "media_type": "video",
+        "hashtag_count": len(hashtags),
         "title": title,
         "author": author,
         "duration": duration_sec,
+        "bundle_dir": str(bundle_dir),
         "file_path": str(dest),
+        "post_md_path": str(md_path),
     }
 
 
-def fetch_xiaohongshu_playwright(
-    url: str,
-    out_dir: Path,
-    images_dir: Path,
-    transcripts_dir: Path,
-    mode: str,
-) -> dict[str, Any]:
+def fetch_xiaohongshu_playwright(url: str, out_root: Path, mode: str) -> dict[str, Any]:
     emit("STATUS", "Resolving RedNote / XHS anonymously…")
     from playwright.sync_api import sync_playwright
 
@@ -732,6 +906,7 @@ def fetch_xiaohongshu_playwright(
                         }
                         let videoUrls = [];
                         let imageUrls = [];
+                        let tagList = [];
                         if (note) {
                             const v = note.video && note.video.media && note.video.media.stream;
                             if (v) {
@@ -757,20 +932,31 @@ def fetch_xiaohongshu_playwright(
                                     if (chosen) imageUrls.push(chosen);
                                 }
                             }
+                            if (Array.isArray(note.tagList)) {
+                                tagList = note.tagList.map(t => (t && t.name) || '').filter(Boolean);
+                            }
                         }
-                        // Fallback DOM scan for carousel slides if __INITIAL_STATE__ was empty
                         if (!imageUrls.length) {
                             const domImgs = Array.from(document.querySelectorAll('.swiper-slide:not(.swiper-slide-duplicate) img, .note-slider-img img, img'))
                                 .map(i => i.src || i.getAttribute('data-src') || '')
                                 .filter(u => (u.includes('sns-web') || u.includes('sns-webpic') || u.includes('notes_pre_post')) && !u.includes('avatar'));
                             imageUrls = Array.from(new Set(domImgs));
                         }
+                        const inter = (note && note.interactInfo) || {};
                         return {
                             noteType: (note && note.type) || '',
-                            title: (note && (note.title || note.desc)) || '',
+                            title: (note && note.title) || '',
                             desc: (note && note.desc) || '',
                             author: (note && note.user && note.user.nickname) || '',
+                            time: (note && (note.time || note.lastUpdateTime)) || 0,
                             duration: (note && note.video && note.video.capa && note.video.capa.duration) || 0,
+                            stats: {
+                                likes: inter.likedCount || '',
+                                collects: inter.collectedCount || '',
+                                comments: inter.commentCount || '',
+                                shares: inter.shareCount || ''
+                            },
+                            tagList,
                             videoUrls,
                             imageUrls
                         };
@@ -789,8 +975,13 @@ def fetch_xiaohongshu_playwright(
 
     raw_title = (note_info.get("title") or "").strip()
     raw_desc = (note_info.get("desc") or "").strip()
+    caption, hashtags = clean_caption_and_hashtags(raw_desc, note_info.get("tagList") or [])
+    display_title = raw_title or (caption.splitlines()[0] if caption else "") or "rednote_post"
+    safe_title = sanitize_filename(display_title, fallback="rednote_post")
     author = note_info.get("author") or ""
     duration_sec = int(note_info.get("duration") or 0)
+    published_at = format_timestamp(note_info.get("time"))
+    stats = note_info.get("stats") or {}
 
     # 1. Video note
     video_urls = list(note_info.get("videoUrls") or []) + network_mp4s
@@ -805,9 +996,9 @@ def fetch_xiaohongshu_playwright(
             dedup_videos.append(u)
 
     if dedup_videos:
-        title = sanitize_filename(raw_title, fallback="rednote_video")
-        emit("STATUS", f"Downloading {title[:32]}…")
-        dest = unique_path(out_dir, title, "mp4")
+        bundle_dir = bundle_dir_for(out_root, safe_title, fallback="rednote_video")
+        emit("STATUS", f"Downloading {safe_title[:32]}…")
+        dest = bundle_dir / f"{safe_title}.mp4"
         last_err: Exception | None = None
         for cand in dedup_videos[:6]:
             try:
@@ -818,40 +1009,65 @@ def fetch_xiaohongshu_playwright(
                 last_err = exc
         if last_err is not None:
             raise RuntimeError(f"RedNote/XHS video download failed: {last_err}")
+
+        md_path, _ = write_post_bundle_meta(
+            bundle_dir,
+            platform="rednote",
+            url=url,
+            title=display_title,
+            author=author,
+            caption=caption,
+            hashtags=hashtags,
+            published_at=published_at,
+            duration_sec=duration_sec,
+            stats=stats,
+            media_type="video",
+            media_files=[dest.name],
+        )
         return {
             "ok": True,
             "platform": "rednote",
             "media_type": "video",
-            "title": title,
+            "hashtag_count": len(hashtags),
+            "title": display_title,
             "author": author,
             "duration": duration_sec,
+            "bundle_dir": str(bundle_dir),
             "file_path": str(dest),
+            "post_md_path": str(md_path),
         }
 
     # 2. Image / Carousel note
     image_urls = list(note_info.get("imageUrls") or [])
     if image_urls:
-        title = sanitize_filename(raw_title or raw_desc, fallback="rednote_photos")
-        saved_path, count = download_image_carousel(image_urls, images_dir, title, headers)
-        res: dict[str, Any] = {
+        bundle_dir = bundle_dir_for(out_root, safe_title, fallback="rednote_photos")
+        saved_names = download_images_into_bundle(image_urls, bundle_dir, headers)
+        md_path, _ = write_post_bundle_meta(
+            bundle_dir,
+            platform="rednote",
+            url=url,
+            title=display_title,
+            author=author,
+            caption=caption,
+            hashtags=hashtags,
+            published_at=published_at,
+            stats=stats,
+            media_type="images",
+            media_files=saved_names,
+        )
+        return {
             "ok": True,
             "platform": "rednote",
             "media_type": "images",
-            "image_count": count,
-            "title": title,
+            "image_count": len(saved_names),
+            "hashtag_count": len(hashtags),
+            "title": display_title,
             "author": author,
             "duration": 0,
-            "file_path": str(saved_path),
+            "bundle_dir": str(bundle_dir),
+            "file_path": str(bundle_dir),
+            "post_md_path": str(md_path),
         }
-        if raw_title and raw_desc and not raw_desc.startswith(raw_title):
-            full_caption = f"{raw_title}\n\n{raw_desc}".strip()
-        else:
-            full_caption = (raw_desc or raw_title).strip()
-        if mode == "audio" and full_caption:
-            tpath = save_caption_transcript(transcripts_dir, title, full_caption)
-            if tpath:
-                res["transcript_path"] = str(tpath)
-        return res
 
     raise RuntimeError(
         "Could not load RedNote/XHS post (paste the full share link including ?xsec_token=… if login-gated)."
@@ -884,27 +1100,38 @@ def has_audio_stream(file_path: str) -> bool:
 def fetch_ytdlp(
     url: str,
     platform: str,
-    out_dir: Path,
-    transcripts_dir: Path,
+    out_root: Path,
     mode: str,
     preferred_lang: str = "en",
 ) -> dict[str, Any]:
-    # Fast-path: When transcribing YouTube (or other yt-dlp sites with anonymous official captions),
-    # grab creator-uploaded official subtitles directly instead of downloading audio & running ASR.
+    # Fast-path: YouTube official creator-uploaded captions skip audio download & ASR completely
     if mode == "audio" and platform == "youtube":
-        sub_res = try_fetch_official_captions(url, platform, transcripts_dir, preferred_lang)
+        sub_res = try_fetch_official_captions(url, platform, out_root, preferred_lang)
         if sub_res is not None:
             return sub_res
         emit("STATUS", "No official captions · downloading audio…")
 
     ytdlp = find_bin("yt-dlp")
     ffmpeg = find_bin("ffmpeg")
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_root.mkdir(parents=True, exist_ok=True)
     emit("STATUS", f"Fetching from {platform.capitalize()}…")
 
-    before_files = {p.name for p in out_dir.iterdir() if p.is_file()}
+    # Stage inside a clean temp subfolder first, then move into the deterministic <Title>/ bundle folder
+    stage_dir = out_root / f".siphon_stage_{os.getpid()}"
+    stage_dir.mkdir(parents=True, exist_ok=True)
 
-    out_tmpl = str(out_dir / "%(title).80B.%(ext)s")
+    lang_code = preferred_lang.strip().lower()
+    use_lang_filter = lang_code in ("en", "zh")
+    localized_title: str | None = None
+    if platform == "youtube" and use_lang_filter:
+        localized_title = fetch_youtube_localized_title(url, lang_code)
+
+    if localized_title:
+        safe_stem = sanitize_filename(localized_title, fallback="video")
+        out_tmpl = str(stage_dir / f"{safe_stem}.%(ext)s")
+    else:
+        out_tmpl = str(stage_dir / "%(title).80B.%(ext)s")
+
     cmd = [
         ytdlp,
         "--proxy", "",
@@ -912,6 +1139,7 @@ def fetch_ytdlp(
         "--progress",
         "--newline",
         "--windows-filenames",
+        "--write-info-json",
         "--socket-timeout", "20",
         "--retries", "10",
         "--fragment-retries", "10",
@@ -925,21 +1153,10 @@ def fetch_ytdlp(
         "--print", "before_dl:META_DURATION:%(duration)s",
     ]
 
-    lang_code = preferred_lang.strip().lower()
-    use_lang_filter = lang_code in ("en", "zh")
-    localized_title: str | None = None
     if platform == "youtube" and use_lang_filter:
-        localized_title = fetch_youtube_localized_title(url, lang_code)
         cmd += ["--extractor-args", f"youtube:lang={lang_code}"]
     elif platform == "bilibili":
-        # Chunked range requests prevent Akamai CDN mid-stream throttling/drops on large Bilibili files
         cmd += ["--http-chunk-size", "10M"]
-
-    if localized_title:
-        safe_stem = sanitize_filename(localized_title, fallback="video")
-        out_tmpl = str(out_dir / f"{safe_stem}.%(ext)s")
-        o_idx = cmd.index("-o")
-        cmd[o_idx + 1] = out_tmpl
 
     if mode == "audio":
         if use_lang_filter:
@@ -970,8 +1187,8 @@ def fetch_ytdlp(
     cmd.append(url)
 
     pct_re = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
-    final_path = ""
-    title = ""
+    staged_path = ""
+    raw_title = ""
     author = ""
     duration_sec = 0
     err_lines: list[str] = []
@@ -980,108 +1197,143 @@ def fetch_ytdlp(
     is_two_stream = (mode == "video")
     last_emitted_pct = -1
 
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-    )
-    assert proc.stdout is not None
-    for line in proc.stdout:
-        s = line.strip()
-        if not s:
-            continue
-        if s.startswith("FINAL_PATH:"):
-            final_path = s[len("FINAL_PATH:"):].strip()
-        elif s.startswith("META_TITLE:"):
-            title = s[len("META_TITLE:"):].strip()
-        elif s.startswith("META_AUTHOR:"):
-            author = s[len("META_AUTHOR:"):].strip()
-        elif s.startswith("META_DURATION:"):
-            try:
-                duration_sec = int(float(s[len("META_DURATION:"):].strip()))
-            except Exception:
-                pass
-        elif s.startswith("[download] Destination:"):
-            stream_idx += 1
-            if is_two_stream:
-                if stream_idx == 1:
-                    emit("STATUS", f"Downloading video from {platform.capitalize()}…")
-                else:
-                    emit("STATUS", "Downloading audio track…")
-        elif s.startswith("[Merger]") or s.startswith("[ExtractAudio]"):
-            emit("STATUS", "Merging audio & video…")
-            if last_emitted_pct < 96:
-                emit("PROGRESS", 96)
-                last_emitted_pct = 96
-        else:
-            m = pct_re.search(s)
-            if m:
-                raw_pct = float(m.group(1))
-                if is_two_stream:
-                    # Smooth monotonic progress across Video (5-78%) + Audio (78-95%) + Merge (96-100%)
-                    if stream_idx <= 1:
-                        mapped = int(5 + raw_pct * 0.73)
-                    else:
-                        mapped = int(78 + raw_pct * 0.17)
-                else:
-                    mapped = int(5 + raw_pct * 0.90)
-                mapped = min(95, max(5, mapped))
-                if mapped > last_emitted_pct:
-                    emit("PROGRESS", mapped)
-                    last_emitted_pct = mapped
-            elif "ERROR:" in s:
-                detail = s.split("ERROR:", 1)[1].strip()
-                if detail:
-                    err_lines.append(detail)
-                else:
-                    err_lines.append("Connection timed out or dropped by server — please retry.")
-            elif "WARNING:" in s:
-                warn_lines.append(s)
-
-    rc = proc.wait()
-    if rc != 0 or not final_path or not os.path.exists(final_path):
-        # Clean up any partial .part or orphaned unmerged DASH temp files (*.f12345.mp4 / *.f12345.m4a)
-        for p in out_dir.iterdir():
-            if not p.is_file() or p.name in before_files:
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            s = line.strip()
+            if not s:
                 continue
-            if p.name.endswith(".part") or re.search(r"\.f\d+\.[a-z0-9]{2,4}$", p.name, re.I):
+            if s.startswith("FINAL_PATH:"):
+                staged_path = s[len("FINAL_PATH:"):].strip()
+            elif s.startswith("META_TITLE:"):
+                raw_title = s[len("META_TITLE:"):].strip()
+            elif s.startswith("META_AUTHOR:"):
+                author = s[len("META_AUTHOR:"):].strip()
+            elif s.startswith("META_DURATION:"):
                 try:
-                    p.unlink()
+                    duration_sec = int(float(s[len("META_DURATION:"):].strip()))
                 except Exception:
                     pass
-        msg = err_lines[-1] if err_lines else (warn_lines[-1] if warn_lines else f"yt-dlp exited with code {rc}")
-        raise RuntimeError(msg)
+            elif s.startswith("[download] Destination:"):
+                stream_idx += 1
+                if is_two_stream:
+                    if stream_idx == 1:
+                        emit("STATUS", f"Downloading video from {platform.capitalize()}…")
+                    else:
+                        emit("STATUS", "Downloading audio track…")
+            elif s.startswith("[Merger]") or s.startswith("[ExtractAudio]"):
+                emit("STATUS", "Merging audio & video…")
+                if last_emitted_pct < 96:
+                    emit("PROGRESS", 96)
+                    last_emitted_pct = 96
+            else:
+                m = pct_re.search(s)
+                if m:
+                    raw_pct = float(m.group(1))
+                    if is_two_stream:
+                        if stream_idx <= 1:
+                            mapped = int(5 + raw_pct * 0.73)
+                        else:
+                            mapped = int(78 + raw_pct * 0.17)
+                    else:
+                        mapped = int(5 + raw_pct * 0.90)
+                    mapped = min(95, max(5, mapped))
+                    if mapped > last_emitted_pct:
+                        emit("PROGRESS", mapped)
+                        last_emitted_pct = mapped
+                elif "ERROR:" in s:
+                    detail = s.split("ERROR:", 1)[1].strip()
+                    err_lines.append(detail or "Connection timed out or dropped by server — please retry.")
+                elif "WARNING:" in s:
+                    warn_lines.append(s)
 
-    # Verify video downloads actually include an audio track (never silently deliver a mute DASH stream)
-    if mode == "video" and not has_audio_stream(final_path):
-        emit("STATUS", "Warning: source video has no audio stream")
+        rc = proc.wait()
+        if rc != 0 or not staged_path or not os.path.exists(staged_path):
+            msg = err_lines[-1] if err_lines else (warn_lines[-1] if warn_lines else f"yt-dlp exited with code {rc}")
+            raise RuntimeError(msg)
 
-    emit("PROGRESS", 100)
-    return {
-        "ok": True,
-        "platform": platform,
-        "media_type": "audio" if mode == "audio" else "video",
-        "title": localized_title or title or Path(final_path).stem,
-        "author": "" if author == "NA" else author,
-        "duration": duration_sec,
-        "file_path": final_path,
-    }
+        # Read rich metadata from yt-dlp's .info.json (zero extra network requests!)
+        info_data: dict[str, Any] = {}
+        info_files = list(stage_dir.glob("*.info.json"))
+        if info_files:
+            try:
+                info_data = json.loads(info_files[0].read_text(encoding="utf-8"))
+            except Exception:
+                info_data = {}
+
+        orig_title = info_data.get("title") or raw_title or Path(staged_path).stem
+        display_title = localized_title or orig_title
+        safe_title = sanitize_filename(display_title, fallback="video")
+        final_author = (info_data.get("uploader") or info_data.get("channel") or ("" if author == "NA" else author)).strip()
+        final_dur = int(float(info_data.get("duration") or duration_sec or 0))
+        caption, hashtags = clean_caption_and_hashtags(
+            info_data.get("description") or "",
+            info_data.get("tags") or [],
+        )
+        stats = {
+            "views": info_data.get("view_count"),
+            "likes": info_data.get("like_count"),
+            "comments": info_data.get("comment_count"),
+        }
+        published_at = format_timestamp(info_data.get("upload_date") or info_data.get("timestamp"))
+
+        bundle_dir = bundle_dir_for(out_root, safe_title, fallback="video")
+        src_file = Path(staged_path)
+        dest_file = bundle_dir / f"{safe_title}{src_file.suffix}"
+        if dest_file.exists():
+            dest_file.unlink()
+        shutil.move(str(src_file), str(dest_file))
+
+        if mode == "video" and not has_audio_stream(str(dest_file)):
+            emit("STATUS", "Warning: source video has no audio stream")
+
+        md_path, _ = write_post_bundle_meta(
+            bundle_dir,
+            platform=platform,
+            url=url,
+            title=display_title,
+            original_title=orig_title,
+            author=final_author,
+            caption=caption,
+            hashtags=hashtags,
+            published_at=published_at,
+            duration_sec=final_dur,
+            stats=stats,
+            media_type="audio" if mode == "audio" else "video",
+            media_files=[dest_file.name],
+        )
+
+        emit("PROGRESS", 100)
+        return {
+            "ok": True,
+            "platform": platform,
+            "media_type": "audio" if mode == "audio" else "video",
+            "hashtag_count": len(hashtags),
+            "title": display_title,
+            "author": final_author,
+            "duration": final_dur,
+            "bundle_dir": str(bundle_dir),
+            "file_path": str(dest_file),
+            "post_md_path": str(md_path),
+        }
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Universal multi-platform media & caption fetcher for Siphon")
+    parser = argparse.ArgumentParser(description="Universal multi-platform media, caption & subtitle bundler for Siphon")
     parser.add_argument("input", help="URL or raw share text containing a URL")
-    parser.add_argument("--out", type=Path, required=True, help="Destination folder for downloaded videos/audio")
-    parser.add_argument("--images-dir", type=Path, default=None, help="Destination folder for downloaded images/carousels")
-    parser.add_argument("--transcripts-dir", type=Path, default=None, help="Destination folder for official captions/text")
+    parser.add_argument("--out", type=Path, required=True, help="Unified Siphon output root folder (each post gets <out>/<Title>/)")
     parser.add_argument("--mode", choices=["video", "audio"], default="video", help="Download full media or fast audio/captions")
     parser.add_argument("--lang", choices=["en", "zh", "original"], default="en", help="Preferred audio/caption language")
     args = parser.parse_args()
-
-    images_dir = args.images_dir or (args.out.parent / "Images")
-    transcripts_dir = args.transcripts_dir or (args.out.parent / "Transcripts")
 
     url = extract_url(args.input)
     if not url:
@@ -1091,19 +1343,19 @@ def main() -> None:
     platform = detect_platform(url)
     try:
         if platform == "image":
-            res = fetch_direct_image(url, images_dir)
+            res = fetch_direct_image(url, args.out)
         elif platform == "douyin":
-            res = fetch_douyin(url, args.out, images_dir, transcripts_dir, args.mode)
+            res = fetch_douyin(url, args.out, args.mode)
         elif platform == "xiaohongshu":
             if "rednote.com" in url.lower():
-                res = fetch_xiaohongshu_playwright(url, args.out, images_dir, transcripts_dir, args.mode)
+                res = fetch_xiaohongshu_playwright(url, args.out, args.mode)
             else:
                 try:
-                    res = fetch_ytdlp(url, platform, args.out, transcripts_dir, args.mode, args.lang)
+                    res = fetch_ytdlp(url, platform, args.out, args.mode, args.lang)
                 except Exception:
-                    res = fetch_xiaohongshu_playwright(url, args.out, images_dir, transcripts_dir, args.mode)
+                    res = fetch_xiaohongshu_playwright(url, args.out, args.mode)
         else:
-            res = fetch_ytdlp(url, platform, args.out, transcripts_dir, args.mode, args.lang)
+            res = fetch_ytdlp(url, platform, args.out, args.mode, args.lang)
         emit("RESULT", res)
     except Exception as exc:
         emit("RESULT", {"ok": False, "platform": platform, "error": str(exc)})

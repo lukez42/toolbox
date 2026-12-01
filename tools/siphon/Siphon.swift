@@ -63,65 +63,70 @@ let INK_TERTIARY = adaptiveColor(
     dark:  NSColor(calibratedWhite: 0.90, alpha: 0.68)
 )
 let SURFACE_FILL = adaptiveColor(
-    light: NSColor(calibratedWhite: 1.0, alpha: 0.56),
-    dark:  NSColor(calibratedWhite: 0.04, alpha: 0.36)
+    light: NSColor(calibratedWhite: 1.0, alpha: 0.52),
+    dark:  NSColor(calibratedWhite: 1.0, alpha: 0.11)
 )
 let SURFACE_HOVER = adaptiveColor(
-    light: NSColor(calibratedWhite: 1.0, alpha: 0.72),
-    dark:  NSColor(calibratedWhite: 0.08, alpha: 0.48)
+    light: NSColor(calibratedWhite: 1.0, alpha: 0.70),
+    dark:  NSColor(calibratedWhite: 1.0, alpha: 0.17)
 )
 let SURFACE_PRESSED = adaptiveColor(
-    light: NSColor(calibratedWhite: 1.0, alpha: 0.84),
-    dark:  NSColor(calibratedWhite: 0.12, alpha: 0.58)
+    light: NSColor(calibratedWhite: 1.0, alpha: 0.82),
+    dark:  NSColor(calibratedWhite: 1.0, alpha: 0.23)
 )
 let SURFACE_STROKE = adaptiveColor(
-    light: NSColor(calibratedWhite: 1.0, alpha: 0.82),
+    light: NSColor(calibratedWhite: 1.0, alpha: 0.85),
     dark:  NSColor(calibratedWhite: 1.0, alpha: 0.24)
 )
 let SURFACE_OUTER_HAIRLINE = adaptiveColor(
-    light: NSColor(calibratedWhite: 0.0, alpha: 0.11),
-    dark:  NSColor(calibratedWhite: 1.0, alpha: 0.18)
+    light: NSColor(calibratedWhite: 0.0, alpha: 0.10),
+    dark:  NSColor(calibratedWhite: 1.0, alpha: 0.16)
 )
 let SURFACE_SPECULAR = adaptiveColor(
-    light: NSColor(calibratedWhite: 1.0, alpha: 0.88),
+    light: NSColor(calibratedWhite: 1.0, alpha: 0.90),
     dark:  NSColor(calibratedWhite: 1.0, alpha: 0.30)
 )
 
-/// Adaptive glass card surface with crisp specular highlight for ultra-clear Liquid Glass.
+/// Adaptive glass card surface with crisp specular highlight for macOS 26 Liquid Glass.
 class GlassCardView: NSView {
-    var cornerRadius: CGFloat = 10
+    var cornerRadius: CGFloat = 11
+    var customFill: NSColor? = nil
     override func draw(_ dirtyRect: NSRect) {
         let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
         let path = NSBezierPath(roundedRect: rect, xRadius: cornerRadius, yRadius: cornerRadius)
-        SURFACE_FILL.setFill()
+        (customFill ?? SURFACE_FILL).setFill()
         path.fill()
         SURFACE_OUTER_HAIRLINE.setStroke()
         path.lineWidth = 1.0
         path.stroke()
 
         let inner = NSBezierPath(roundedRect: bounds.insetBy(dx: 1.25, dy: 1.25), xRadius: max(1, cornerRadius - 1), yRadius: max(1, cornerRadius - 1))
-        SURFACE_SPECULAR.withAlphaComponent(0.38).setStroke()
+        SURFACE_SPECULAR.withAlphaComponent(0.40).setStroke()
         inner.lineWidth = 0.75
         inner.stroke()
     }
 }
 
-/// Creates a genuine macOS 26 Tahoe ultra-clear Liquid Glass backdrop (`NSGlassEffectView.Style.clear`)
-/// matching the latest iOS 26 / macOS 26 high-transparency optical glass aesthetic,
-/// with graceful fallback to `NSVisualEffectView` on macOS 14–15.
-func makeLiquidGlassBackdrop(frame: NSRect, cornerRadius: CGFloat = 18) -> (root: NSView, content: NSView) {
+/// Creates Apple's balanced macOS 26 Tahoe Liquid Glass backdrop (`NSGlassEffectView.Style.regular`
+/// with luminous adaptive tint), matching the legibility & curved glass bevel of macOS 26
+/// Notification banners ("Private Relay is Active") over both jet-black and pure-white windows.
+func makeLiquidGlassBackdrop(frame: NSRect, cornerRadius: CGFloat = 22) -> (root: NSView, content: NSView) {
     let content = NSView(frame: NSRect(origin: .zero, size: frame.size))
     content.autoresizingMask = [.width, .height]
     if #available(macOS 26.0, *) {
         let glass = NSGlassEffectView(frame: frame)
-        glass.style = .clear
+        glass.style = .regular
         glass.cornerRadius = cornerRadius
+        glass.tintColor = adaptiveColor(
+            light: NSColor(calibratedWhite: 1.0, alpha: 0.22),
+            dark:  NSColor(calibratedWhite: 0.08, alpha: 0.20)
+        )
         glass.autoresizingMask = [.width, .height]
         glass.contentView = content
         return (glass, content)
     } else {
         let vib = NSVisualEffectView(frame: frame)
-        vib.material = .hudWindow
+        vib.material = .popover
         vib.blendingMode = .behindWindow
         vib.state = .active
         vib.autoresizingMask = [.width, .height]
@@ -1872,9 +1877,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         try? fm.createDirectory(at: LOGS_URL, withIntermediateDirectories: true)
 
         loadSettings()
-        try? fm.createDirectory(at: videosDirURL(), withIntermediateDirectories: true)
-        try? fm.createDirectory(at: imagesDirURL(), withIntermediateDirectories: true)
-        try? fm.createDirectory(at: transcriptsDirURL(), withIntermediateDirectories: true)
+        try? fm.createDirectory(at: outputRootURL(), withIntermediateDirectories: true)
         saveSettings() // Persist default unified output folder on first launch
         syncWxConfigAndHook()
         seedSeenFiles()
@@ -1920,22 +1923,141 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: Settings & wx_channels_download Sync
 
-    /// Unified user output root (default: ~/Downloads/Siphon) containing Videos/, Images/, & Transcripts/.
+    /// Unified user output root (default: ~/Downloads/Siphon).
+    /// Each video or photo post gets its own clean bundle folder: <OutputRoot>/<Title>/
+    /// containing media (.mp4 or 01.jpg..), post.md (title + caption + #hashtags), metadata.json, & transcript.txt/.srt/.vtt.
     func outputRootURL() -> URL {
         let raw = settings.download_dir.isEmpty ? defaultDownloadDirPath() : settings.download_dir
         return URL(fileURLWithPath: (raw as NSString).expandingTildeInPath)
     }
 
-    func videosDirURL() -> URL {
-        outputRootURL().appendingPathComponent("Videos")
+    func sanitizeFolderName(_ raw: String, fallback: String = "post") -> String {
+        let bad = CharacterSet(charactersIn: "\\/:*?\"<>|\r\n\t")
+        let pieces = raw.components(separatedBy: bad).joined(separator: " ")
+        let collapsed = pieces.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: " ."))
+        let clipped = String(collapsed.prefix(80)).trimmingCharacters(in: CharacterSet(charactersIn: " ."))
+        return clipped.isEmpty ? fallback : clipped
     }
 
-    func imagesDirURL() -> URL {
-        outputRootURL().appendingPathComponent("Images")
+    func bundleDir(forTitle title: String, fallback: String = "post") -> URL {
+        let dir = outputRootURL().appendingPathComponent(sanitizeFolderName(title, fallback: fallback))
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
     }
 
-    func transcriptsDirURL() -> URL {
-        outputRootURL().appendingPathComponent("Transcripts")
+    func writeWeChatPostBundleMeta(bundleDir: URL, video: CapturedVideo) {
+        try? FileManager.default.createDirectory(at: bundleDir, withIntermediateDirectories: true)
+        var rawDesc = video.title
+        var likes = 0
+        var comments = 0
+        var favs = 0
+        var publishedAt = ""
+        if let feed = (try? JSONSerialization.jsonObject(with: video.rawFeedJSON)) as? [String: Any] {
+            let descDict = feed["objectDesc"] as? [String: Any] ?? [:]
+            if let d = descDict["description"] as? String, !d.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                rawDesc = d.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            likes = (feed["likeCount"] as? NSNumber)?.intValue ?? 0
+            comments = (feed["commentCount"] as? NSNumber)?.intValue ?? 0
+            favs = (feed["favCount"] as? NSNumber)?.intValue ?? 0
+            if let ct = (feed["createTime"] as? NSNumber)?.doubleValue, ct > 1_000_000_000 {
+                let fmt = DateFormatter()
+                fmt.dateFormat = "yyyy-MM-dd HH:mm"
+                publishedAt = fmt.string(from: Date(timeIntervalSince1970: ct))
+            }
+        }
+
+        // Extract deduplicated #hashtags from caption
+        var hashtags: [String] = []
+        var seenTags: Set<String> = []
+        if let regex = try? NSRegularExpression(pattern: #"#([^#\s\[\]【】()（）,，。!！?？;；:：/\\|]+)"#) {
+            let ns = rawDesc as NSString
+            for m in regex.matches(in: rawDesc, range: NSRange(location: 0, length: ns.length)) {
+                let t = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !t.isEmpty && !seenTags.contains(t.lowercased()) {
+                    seenTags.insert(t.lowercased())
+                    hashtags.append("#\(t)")
+                }
+            }
+        }
+
+        var md = ["# \(video.title)", ""]
+        if !video.author.isEmpty { md.append("- **Author:** \(video.author)") }
+        md.append("- **Platform:** WeChat Channels")
+        if !publishedAt.isEmpty { md.append("- **Published:** \(publishedAt)") }
+        if video.durationSec > 0 { md.append("- **Duration:** \(formatDuration(video.durationSec))") }
+        var statBits: [String] = []
+        if likes > 0 { statBits.append("Likes: \(likes)") }
+        if comments > 0 { statBits.append("Comments: \(comments)") }
+        if favs > 0 { statBits.append("Favorites: \(favs)") }
+        if !statBits.isEmpty { md.append("- **Stats:** \(statBits.joined(separator: " · "))") }
+        if !hashtags.isEmpty { md.append("- **Hashtags:** \(hashtags.joined(separator: " "))") }
+        if !rawDesc.isEmpty {
+            md.append("")
+            md.append("## Caption / Description")
+            md.append("")
+            md.append(rawDesc)
+        }
+        try? (md.joined(separator: "\n") + "\n").write(to: bundleDir.appendingPathComponent("post.md"), atomically: true, encoding: .utf8)
+
+        let meta: [String: Any] = [
+            "platform": "wxchannels",
+            "id": video.id,
+            "title": video.title,
+            "author": video.author,
+            "published_at": publishedAt,
+            "duration_sec": video.durationSec,
+            "media_type": video.isAlbum ? "images" : "video",
+            "caption": rawDesc,
+            "hashtags": hashtags,
+            "stats": ["likes": likes, "comments": comments, "favorites": favs]
+        ]
+        if let jsonData = try? JSONSerialization.data(withJSONObject: meta, options: [.prettyPrinted, .sortedKeys]) {
+            try? jsonData.write(to: bundleDir.appendingPathComponent("metadata.json"))
+        }
+    }
+
+    func updateBundleMetadataTranscript(in bundleDir: URL, transcriptFileName: String) {
+        let metaURL = bundleDir.appendingPathComponent("metadata.json")
+        guard let data = try? Data(contentsOf: metaURL),
+              var obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return
+        }
+        obj["transcript_file"] = transcriptFileName
+        if let out = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]) {
+            try? out.write(to: metaURL)
+        }
+    }
+
+    func findNewestTextFile(in root: URL) -> URL? {
+        let fm = FileManager.default
+        guard let en = fm.enumerator(
+            at: root,
+            includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else { return nil }
+        var bestTranscript: (URL, Date)? = nil
+        var bestPost: (URL, Date)? = nil
+        for case let url as URL in en {
+            guard (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
+            let name = url.lastPathComponent.lowercased()
+            let ext = url.pathExtension.lowercased()
+            let mdate = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            if ext == "txt" {
+                if bestTranscript == nil || mdate > bestTranscript!.1 {
+                    bestTranscript = (url, mdate)
+                }
+            } else if name == "post.md" {
+                if bestPost == nil || mdate > bestPost!.1 {
+                    bestPost = (url, mdate)
+                }
+            }
+        }
+        if let t = bestTranscript, let p = bestPost {
+            return t.1 >= p.1 ? t.0 : p.0
+        }
+        return bestTranscript?.0 ?? bestPost?.0
     }
 
     func loadSettings() {
@@ -1992,11 +2114,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
 
-        // 2. Sync download.dir (Videos/ inside unified output folder) & inject.globalScript in config.yaml
-        let dlPath = videosDirURL().path
+        // 2. Sync download.dir (unified output root) & inject.globalScript in config.yaml
+        let dlPath = outputRootURL().path
         try? fm.createDirectory(atPath: dlPath, withIntermediateDirectories: true)
-        try? fm.createDirectory(at: imagesDirURL(), withIntermediateDirectories: true)
-        try? fm.createDirectory(at: transcriptsDirURL(), withIntermediateDirectories: true)
 
         guard var yaml = try? String(contentsOfFile: WX_CONFIG, encoding: .utf8) else { return }
         let escapedDir = dlPath.replacingOccurrences(of: "\"", with: "\\\"")
@@ -2045,7 +2165,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func seedSeenFiles() {
-        let folders = [INBOX_URL, videosDirURL()]
+        let folders = [INBOX_URL, outputRootURL()]
         for folder in folders {
             guard let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else { continue }
             for f in files {
@@ -2176,11 +2296,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu.addItem(mCopy)
         menu.addItem(NSMenuItem.separator())
         menu.addItem(makeMenuItem("Transcribe File...", #selector(handlePickFile)))
-        menu.addItem(makeMenuItem("Copy Latest", #selector(handleCopyLatest)))
-        menu.addItem(makeMenuItem("Output Folder (Videos · Images · Text)", #selector(handleOpenOutputRoot)))
-        menu.addItem(makeMenuItem("Transcripts Folder", #selector(handleOpenTranscripts)))
-        menu.addItem(makeMenuItem("Videos Folder", #selector(handleOpenVideos)))
-        menu.addItem(makeMenuItem("Images Folder", #selector(handleOpenImages)))
+        menu.addItem(makeMenuItem("Copy Latest Text", #selector(handleCopyLatest)))
+        menu.addItem(makeMenuItem("Open Siphon Folder", #selector(handleOpenOutputRoot)))
+        menu.addItem(makeMenuItem("Reveal Latest Post Bundle", #selector(handleOpenTranscripts)))
         menu.addItem(makeMenuItem("Change Output Folder…", #selector(handleChooseDownloadDir)))
         menu.addItem(NSMenuItem.separator())
         menu.addItem(makeMenuItem("Quit Siphon", #selector(handleQuit)))
@@ -2211,8 +2329,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.delegate = self
         window.center()
 
-        // Native macOS 26 Liquid Glass backdrop (NSGlassEffectView) with macOS 14-15 fallback
-        let glassPair = makeLiquidGlassBackdrop(frame: NSRect(x: 0, y: 0, width: w, height: h), cornerRadius: 18)
+        // Balanced macOS 26 Liquid Glass backdrop (matching Notification Banner legibility over dark & light apps)
+        let glassPair = makeLiquidGlassBackdrop(frame: NSRect(x: 0, y: 0, width: w, height: h), cornerRadius: 22)
         window.contentView = glassPair.root
         let vib = glassPair.content
 
@@ -2383,16 +2501,26 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         linkClearBtn.onClick = { [weak self] in self?.handleClearLinkField() }
         linkView.addSubview(linkClearBtn)
 
-        linkTextField = NSTextField(frame: NSRect(x: 18, y: contentH - 92, width: w - 36, height: 62))
+        let linkBoxCard = GlassCardView(frame: NSRect(x: 18, y: contentH - 92, width: w - 36, height: 62))
+        linkBoxCard.cornerRadius = 11
+        linkBoxCard.customFill = adaptiveColor(
+            light: NSColor(calibratedWhite: 1.0, alpha: 0.68),
+            dark:  NSColor(calibratedWhite: 0.06, alpha: 0.42)
+        )
+        linkView.addSubview(linkBoxCard)
+
+        linkTextField = NSTextField(frame: NSRect(x: 8, y: 6, width: linkBoxCard.frame.width - 16, height: linkBoxCard.frame.height - 12))
         linkTextField.placeholderString = "Paste any video, photo post, or share link…"
         linkTextField.font = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+        linkTextField.textColor = INK_PRIMARY
+        linkTextField.drawsBackground = false
+        linkTextField.isBezeled = false
+        linkTextField.focusRingType = .none
         linkTextField.usesSingleLineMode = false
         linkTextField.cell?.wraps = true
         linkTextField.cell?.isScrollable = false
         linkTextField.lineBreakMode = .byWordWrapping
-        linkTextField.isBezeled = true
-        linkTextField.bezelStyle = .roundedBezel
-        linkView.addSubview(linkTextField)
+        linkBoxCard.addSubview(linkTextField)
 
         let actionY = contentH - 128
         let halfW = (w - 36 - 10) / 2
@@ -2400,7 +2528,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             frame: NSRect(x: 18, y: actionY, width: halfW, height: 28),
             symbol: "arrow.down.circle",
             title: "Save Media",
-            tooltip: "Download video (MP4) to Videos/ or photo carousel to Images/",
+            tooltip: "Save video or photos + post caption & hashtags into one folder",
             accent: ACCENT_TEAL
         )
         saveLinkBtn.onClick = { [weak self] in self?.handleLinkAction(andTranscribe: false) }
@@ -2410,7 +2538,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             frame: NSRect(x: 18 + halfW + 10, y: actionY, width: halfW, height: 28),
             symbol: "waveform",
             title: "Transcribe",
-            tooltip: "Use official YouTube captions if available, or transcribe audio to Transcripts/",
+            tooltip: "Bundle official captions or ASR transcript + post caption & hashtags",
             accent: ACCENT_GOLD
         )
         asrLinkBtn.onClick = { [weak self] in self?.handleLinkAction(andTranscribe: true) }
@@ -2515,9 +2643,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let dockW: CGFloat = (w - 36) / 5.0
         let actions: [(String, String, String, Bool, () -> Void)] = [
             ("plus.circle", "File", "Transcribe a local video/audio file", false, { [weak self] in self?.handlePickFile() }),
-            ("doc.on.doc", "Copy", "Copy latest transcript to clipboard", false, { [weak self] in self?.handleCopyLatest() }),
-            ("doc.text", "Text", "Open Transcripts folder", false, { [weak self] in self?.handleOpenTranscripts() }),
-            ("film", "Videos", "Open Videos folder", false, { [weak self] in self?.handleOpenVideos() }),
+            ("doc.on.doc", "Copy", "Copy latest transcript or post caption", false, { [weak self] in self?.handleCopyLatest() }),
+            ("doc.text", "Latest", "Reveal latest saved post bundle", false, { [weak self] in self?.handleOpenTranscripts() }),
+            ("folder", "Folder", "Open Siphon output folder", false, { [weak self] in self?.handleOpenOutputRoot() }),
             ("power", "Quit", "Stop capture & quit Siphon", true, { [weak self] in self?.handleQuit() }),
         ]
         for (idx, item) in actions.enumerated() {
@@ -2777,7 +2905,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if FileManager.default.fileExists(atPath: url.path) {
             NSWorkspace.shared.activateFileViewerSelecting([url])
         } else {
-            handleOpenVideos()
+            handleOpenOutputRoot()
         }
     }
 
@@ -2832,12 +2960,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
 
-        let videosDir = videosDirURL()
-        let imagesDir = imagesDirURL()
-        let transcriptsDir = transcriptsDirURL()
-        try? FileManager.default.createDirectory(at: videosDir, withIntermediateDirectories: true)
-        try? FileManager.default.createDirectory(at: imagesDir, withIntermediateDirectories: true)
-        try? FileManager.default.createDirectory(at: transcriptsDir, withIntermediateDirectories: true)
+        let outRoot = outputRootURL()
+        try? FileManager.default.createDirectory(at: outRoot, withIntermediateDirectories: true)
         setLinkProgress(6, status: "Resolving link…", color: ACCENT_TEAL)
         stateLock.lock()
         activeTransferLabel = "Resolving…"
@@ -2867,9 +2991,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             proc.arguments = [
                 scriptURL.path,
                 rawText,
-                "--out", videosDir.path,
-                "--images-dir", imagesDir.path,
-                "--transcripts-dir", transcriptsDir.path,
+                "--out", outRoot.path,
                 "--mode", andTranscribe ? "audio" : "video",
                 "--lang", prefLang
             ]
@@ -2969,15 +3091,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
 
             let filePath = (parsed?["file_path"] as? String) ?? ""
+            let bundleDirPath = (parsed?["bundle_dir"] as? String) ?? ""
+            let postMdPath = (parsed?["post_md_path"] as? String) ?? ""
             let transcriptPath = (parsed?["transcript_path"] as? String) ?? ""
             let mediaType = (parsed?["media_type"] as? String) ?? "video"
             let usedOfficialSubs = (parsed?["used_official_subs"] as? Bool) == true
             let subLang = (parsed?["sub_lang"] as? String) ?? ""
             let imageCount = (parsed?["image_count"] as? NSNumber)?.intValue ?? 0
+            let hashtagCount = (parsed?["hashtag_count"] as? NSNumber)?.intValue ?? 0
             let title = (parsed?["title"] as? String) ?? URL(fileURLWithPath: filePath).deletingPathExtension().lastPathComponent
             let author = (parsed?["author"] as? String) ?? ""
             let platform = ((parsed?["platform"] as? String) ?? "web").capitalized
             let durSec = (parsed?["duration"] as? NSNumber)?.intValue ?? 0
+            let revealTarget = !bundleDirPath.isEmpty ? bundleDirPath : filePath
 
             if !filePath.isEmpty {
                 self.markSkipAutoTranscribe(path: filePath)
@@ -2986,24 +3112,25 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             var metaParts = [platform]
             if !author.isEmpty { metaParts.append(author) }
             if usedOfficialSubs {
-                metaParts.append("Official \(subLang.uppercased()) Captions")
+                metaParts.append("Official \(subLang.uppercased())")
             } else if mediaType == "images" {
                 metaParts.append(imageCount > 1 ? "\(imageCount) photos" : "1 photo")
             } else {
                 let durStr = formatDuration(durSec)
                 if !durStr.isEmpty { metaParts.append(durStr) }
             }
+            if hashtagCount > 0 { metaParts.append("\(hashtagCount) tags") }
             let metaLine = metaParts.joined(separator: " · ")
 
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
-                self.linkLastFilePath = filePath
+                self.linkLastFilePath = revealTarget
                 self.linkResultTitleLbl.stringValue = title
                 self.linkResultMetaLbl.stringValue = metaLine
                 self.linkResultCard.isHidden = false
             }
 
-            // Case 1: YouTube / web official manual captions fast-path (no audio download or ASR needed!)
+            // Case 1: YouTube official manual captions fast-path (bundled with post.md + metadata.json)
             if usedOfficialSubs && !transcriptPath.isEmpty {
                 let txt = (try? String(contentsOfFile: transcriptPath, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 if self.settings.auto_copy && !txt.isEmpty {
@@ -3016,22 +3143,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 Thread.sleep(forTimeInterval: 0.30)
                 self.setLinkProgress(
                     nil,
-                    status: self.settings.auto_copy ? "Done · Official \(subLang.uppercased()) captions copied" : "Done · Official captions saved",
+                    status: self.settings.auto_copy ? "Done · Official \(subLang.uppercased()) captions + post bundled" : "Done · Official captions bundled",
                     color: ACCENT_TEAL
                 )
                 notify(
                     title: "Siphon · Official Captions Ready",
                     subtitle: String(title.prefix(45)),
-                    body: "\(txt.count) chars (\(subLang.uppercased())) · Skipped ASR"
+                    body: "\(txt.count) chars (\(subLang.uppercased())) · Bundled with post.md"
                 )
                 return
             }
 
-            // Case 2: Image / Photo Carousel post (RedNote, Douyin, direct image)
+            // Case 2: Image / Photo Carousel post (bundled with post.md + hashtags + metadata.json)
             if mediaType == "images" {
                 var captionCopied = false
-                if andTranscribe && !transcriptPath.isEmpty,
-                   let cap = try? String(contentsOfFile: transcriptPath, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+                if andTranscribe && !postMdPath.isEmpty,
+                   let cap = try? String(contentsOfFile: postMdPath, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
                    !cap.isEmpty {
                     if self.settings.auto_copy {
                         copyToClipboard(cap)
@@ -3044,41 +3171,42 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 Thread.sleep(forTimeInterval: 0.30)
                 let photoWord = imageCount == 1 ? "1 photo" : "\(imageCount) photos"
                 let doneMsg = captionCopied
-                    ? "Saved \(photoWord) + post text copied"
-                    : "Saved \(photoWord) to \(abbreviatePath(imagesDir.path))"
+                    ? "Bundled \(photoWord) + post text copied"
+                    : "Bundled \(photoWord) + post.md in \(abbreviatePath(revealTarget))"
                 self.setLinkProgress(nil, status: doneMsg, color: ACCENT_TEAL)
                 notify(
-                    title: "Siphon · \(platform) Photos Saved",
+                    title: "Siphon · \(platform) Post Bundled",
                     subtitle: String(title.prefix(45)),
-                    body: doneMsg
+                    body: "\(photoWord) + caption & hashtags saved"
                 )
                 return
             }
 
-            // Case 3: Video/Audio -> Local MLX or Cloud ASR transcription
+            // Case 3: Video/Audio -> Local MLX or Cloud ASR transcription (saved into the same bundle folder!)
             if andTranscribe && !filePath.isEmpty {
                 handedOffToASR = true
                 self.setLinkProgress(100, status: "Transcribing \(title.prefix(24))…", color: ACCENT_GOLD)
                 let fileURL = URL(fileURLWithPath: filePath)
+                let targetBundleDir = !bundleDirPath.isEmpty ? URL(fileURLWithPath: bundleDirPath) : fileURL.deletingLastPathComponent()
                 self.workerQueue.async { [weak self] in
                     self?.stateLock.lock()
                     self?.activeTransferLabel = nil
                     self?.activeTransferProgress = nil
                     self?.stateLock.unlock()
-                    self?.transcribeFile(fileURL)
-                    self?.setLinkProgress(nil, status: "Done · Transcript saved & copied", color: ACCENT_TEAL)
+                    self?.transcribeFile(fileURL, outputDir: targetBundleDir)
+                    self?.setLinkProgress(nil, status: "Done · Transcript + post bundled & copied", color: ACCENT_TEAL)
                 }
             } else {
-                // Case 4: Video saved cleanly to Videos/
+                // Case 4: Video + post.md + metadata.json bundled cleanly together
                 self.stateLock.lock()
                 self.activeTransferProgress = 1.0
                 self.stateLock.unlock()
                 Thread.sleep(forTimeInterval: 0.35)
-                self.setLinkProgress(nil, status: "Saved to \(abbreviatePath(videosDir.path))", color: ACCENT_TEAL)
+                self.setLinkProgress(nil, status: "Bundled in \(abbreviatePath(revealTarget))", color: ACCENT_TEAL)
                 notify(
-                    title: "Siphon · \(platform) Saved",
+                    title: "Siphon · \(platform) Bundled",
                     subtitle: String(title.prefix(45)),
-                    body: "Saved to \(abbreviatePath(videosDir.path))"
+                    body: "Video + caption & hashtags saved in one folder"
                 )
             }
         }
@@ -3153,7 +3281,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     }
                     self.updateVideoState(id: vid, state: .transcribing)
                     self.workerQueue.async { [weak self] in
-                        self?.transcribeFile(url)
+                        self?.transcribeFile(url, outputDir: url.deletingLastPathComponent())
                         self?.updateVideoState(id: vid, state: .transcribed(path: url.path))
                     }
                 }
@@ -3173,8 +3301,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
 
-        let dlDir = video.isAlbum ? imagesDirURL().path : videosDirURL().path
-        try? FileManager.default.createDirectory(atPath: dlDir, withIntermediateDirectories: true)
+        let postBundleDir = bundleDir(forTitle: video.title, fallback: "wechat_\(video.id.suffix(6))")
+        writeWeChatPostBundleMeta(bundleDir: postBundleDir, video: video)
+        let dlDir = postBundleDir.path
 
         updateVideoState(id: videoId, state: .starting)
 
@@ -3394,17 +3523,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 if andTranscribe && !finalPath.isEmpty {
                     updateVideoState(id: videoId, state: .transcribing, taskId: taskId)
                     let fileURL = URL(fileURLWithPath: finalPath)
+                    let targetDir = URL(fileURLWithPath: downloadDir)
                     workerQueue.async { [weak self] in
-                        self?.transcribeFile(fileURL)
-                        self?.updateVideoState(id: videoId, state: .transcribed(path: fileURL.path), taskId: taskId)
+                        self?.transcribeFile(fileURL, outputDir: targetDir)
+                        self?.updateVideoState(id: videoId, state: .transcribed(path: downloadDir), taskId: taskId)
                     }
                 } else {
-                    let savedTarget = finalPath.isEmpty ? downloadDir : finalPath
-                    updateVideoState(id: videoId, state: .saved(path: savedTarget), taskId: taskId)
+                    updateVideoState(id: videoId, state: .saved(path: downloadDir), taskId: taskId)
                     notify(
-                        title: "Siphon · Video Saved",
+                        title: "Siphon · WeChat Post Bundled",
                         subtitle: String(videoTitle.prefix(45)),
-                        body: "Saved to \(abbreviatePath(downloadDir))"
+                        body: "Saved with post.md in \(abbreviatePath(downloadDir))"
                     )
                 }
                 return
@@ -3446,9 +3575,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSApp.activate(ignoringOtherApps: true)
         if panel.runModal() == .OK, let url = panel.url {
             settings.download_dir = url.path
-            try? FileManager.default.createDirectory(at: videosDirURL(), withIntermediateDirectories: true)
-            try? FileManager.default.createDirectory(at: imagesDirURL(), withIntermediateDirectories: true)
-            try? FileManager.default.createDirectory(at: transcriptsDirURL(), withIntermediateDirectories: true)
+            try? FileManager.default.createDirectory(at: outputRootURL(), withIntermediateDirectories: true)
             saveSettings()
             syncWxConfigAndHook()
             seedSeenFiles()
@@ -3456,7 +3583,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             notify(
                 title: "Siphon · Output Folder Updated",
                 subtitle: abbreviatePath(url.path),
-                body: isWxRunning() ? "Videos/ · Images/ · Transcripts/ synced · Restarting Capture…" : "Videos/, Images/, & Transcripts/ will save here."
+                body: isWxRunning() ? "Per-post bundles synced · Restarting Capture…" : "Each post & video will bundle here."
             )
             if isWxRunning() {
                 wxQueue.async { [weak self] in
@@ -3469,22 +3596,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc func handleOpenOutputRoot() {
         let url = outputRootURL()
-        try? FileManager.default.createDirectory(at: videosDirURL(), withIntermediateDirectories: true)
-        try? FileManager.default.createDirectory(at: imagesDirURL(), withIntermediateDirectories: true)
-        try? FileManager.default.createDirectory(at: transcriptsDirURL(), withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         NSWorkspace.shared.open(url)
     }
 
     @objc func handleOpenVideos() {
-        let url = videosDirURL()
-        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        NSWorkspace.shared.open(url)
+        handleOpenOutputRoot()
     }
 
     @objc func handleOpenImages() {
-        let url = imagesDirURL()
-        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        NSWorkspace.shared.open(url)
+        handleOpenOutputRoot()
     }
 
     @objc func handleMasterToggle() {
@@ -3613,31 +3734,26 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc func handleCopyLatest() {
-        let tDir = transcriptsDirURL()
-        guard let files = try? FileManager.default.contentsOfDirectory(
-            at: tDir,
-            includingPropertiesForKeys: [.contentModificationDateKey]
-        ) else { return }
-        let txts = files.filter { $0.pathExtension.lowercased() == "txt" }
-            .sorted {
-                let d1 = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                let d2 = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                return d1 > d2
-            }
-        guard let latest = txts.first,
+        let root = outputRootURL()
+        guard let latest = findNewestTextFile(in: root),
               let text = try? String(contentsOf: latest, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
               !text.isEmpty else {
-            notify(title: "Siphon", subtitle: "No transcripts yet", body: "Capture a video, paste a link, or choose a local file first.")
+            notify(title: "Siphon", subtitle: "No text saved yet", body: "Capture a video, paste a link, or choose a local file first.")
             return
         }
         copyToClipboard(text)
-        notify(title: "Siphon · Copied", subtitle: String(latest.lastPathComponent.prefix(45)), body: "\(text.count) chars on clipboard.")
+        let folderName = latest.deletingLastPathComponent().lastPathComponent
+        notify(title: "Siphon · Copied", subtitle: String(folderName.prefix(45)), body: "\(latest.lastPathComponent) · \(text.count) chars copied.")
     }
 
     @objc func handleOpenTranscripts() {
-        let url = transcriptsDirURL()
-        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        NSWorkspace.shared.open(url)
+        let root = outputRootURL()
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        if let latest = findNewestTextFile(in: root) {
+            NSWorkspace.shared.activateFileViewerSelecting([latest.deletingLastPathComponent()])
+        } else {
+            NSWorkspace.shared.open(root)
+        }
     }
     @objc func handleOpenInbox() { NSWorkspace.shared.open(INBOX_URL) }
 
@@ -3832,7 +3948,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         var foldersToScan: [URL] = [INBOX_URL]
         if !dlOnlyInFlight {
-            let dlURL = videosDirURL()
+            let dlURL = outputRootURL()
             if dlURL.standardizedFileURL.path != INBOX_URL.standardizedFileURL.path {
                 foldersToScan.append(dlURL)
             }
@@ -3888,9 +4004,24 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return true
     }
 
-    func transcribeFile(_ mediaURL: URL) {
+    func resolveTranscriptBundleDir(for mediaURL: URL, explicit outputDir: URL?) -> URL {
+        if let dir = outputDir {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            return dir
+        }
+        let rootStd = outputRootURL().standardizedFileURL.path
+        let parent = mediaURL.deletingLastPathComponent()
+        let parentStd = parent.standardizedFileURL.path
+        if parentStd.hasPrefix(rootStd + "/") {
+            return parent
+        }
+        let stem = mediaURL.deletingPathExtension().lastPathComponent
+        return bundleDir(forTitle: stem, fallback: "transcript")
+    }
+
+    func transcribeFile(_ mediaURL: URL, outputDir: URL? = nil) {
         if settings.model == "api" {
-            transcribeWithExternalAPI(mediaURL)
+            transcribeWithExternalAPI(mediaURL, outputDir: outputDir)
             return
         }
 
@@ -3917,7 +4048,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let stem = mediaURL.deletingPathExtension().lastPathComponent
         let autoCtx = stem.replacingOccurrences(of: "_", with: " ").replacingOccurrences(of: "-", with: " ")
 
-        let tDir = transcriptsDirURL()
+        let tDir = resolveTranscriptBundleDir(for: mediaURL, explicit: outputDir)
         try? FileManager.default.createDirectory(at: tDir, withIntermediateDirectories: true)
 
         var args = [
@@ -4002,7 +4133,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         stateLock.unlock()
         Thread.sleep(forTimeInterval: 0.35)
 
-        let txtURL = tDir.appendingPathComponent(stem + ".txt")
+        // Normalize MLX output filenames to clean transcript.{txt,srt,vtt,json,tsv} inside the bundle folder
+        let fm = FileManager.default
+        for ext in ["txt", "srt", "vtt", "json", "tsv"] {
+            let src = tDir.appendingPathComponent("\(stem).\(ext)")
+            let dst = tDir.appendingPathComponent("transcript.\(ext)")
+            if fm.fileExists(atPath: src.path), src.standardizedFileURL.path != dst.standardizedFileURL.path {
+                try? fm.removeItem(at: dst)
+                try? fm.moveItem(at: src, to: dst)
+            }
+        }
+        let txtURL = tDir.appendingPathComponent("transcript.txt")
+        updateBundleMetadataTranscript(in: tDir, transcriptFileName: "transcript.txt")
         if let text = try? String(contentsOf: txtURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines) {
             if autoCopy && !text.isEmpty { copyToClipboard(text) }
             let rtf = (dur != nil && elapsed > 0) ? String(format: " · %.1fx", dur! / elapsed) : ""
@@ -4018,7 +4160,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: External Cloud ASR Engine (OpenAI-Compatible & Google Gemini)
 
-    func transcribeWithExternalAPI(_ mediaURL: URL) {
+    func transcribeWithExternalAPI(_ mediaURL: URL, outputDir: URL? = nil) {
         let apiKey = loadAPIKey()
         guard !apiKey.isEmpty else {
             notify(title: "Siphon · API Key Missing", subtitle: "Configure External API", body: "Click the gear icon next to API to add your key.")
@@ -4049,7 +4191,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         notify(title: "Siphon · Cloud ASR", subtitle: String(mediaURL.lastPathComponent.prefix(45)), body: "\(modelName) · \(durHint)")
 
         let t0 = Date()
-        let stem = mediaURL.deletingPathExtension().lastPathComponent
         let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("siphon_api_\(UUID().uuidString)")
         try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmpDir) }
@@ -4138,15 +4279,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
 
-        let tDir = transcriptsDirURL()
+        let tDir = resolveTranscriptBundleDir(for: mediaURL, explicit: outputDir)
         try? FileManager.default.createDirectory(at: tDir, withIntermediateDirectories: true)
-        let txtURL = tDir.appendingPathComponent(stem + ".txt")
+        let txtURL = tDir.appendingPathComponent("transcript.txt")
         try? finalText.write(to: txtURL, atomically: true, encoding: .utf8)
 
         if withSrt && !allSrtBlocks.isEmpty {
-            let srtURL = tDir.appendingPathComponent(stem + ".srt")
+            let srtURL = tDir.appendingPathComponent("transcript.srt")
             try? allSrtBlocks.joined(separator: "\n\n").write(to: srtURL, atomically: true, encoding: .utf8)
         }
+        updateBundleMetadataTranscript(in: tDir, transcriptFileName: "transcript.txt")
 
         stateLock.lock()
         targetProgress = 1.0

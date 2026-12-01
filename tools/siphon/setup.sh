@@ -1,22 +1,19 @@
 #!/bin/zsh
 # One-command macOS (Apple Silicon) installer for Siphon.
 # Bootstraps internal engine in ~/Siphon (.venv + mlx-qwen3-asr + playwright, wx_channels_download,
-# private per-machine Root CA), creates unified output folder ~/Downloads/Siphon/{Videos,Images,Transcripts},
+# private per-machine Root CA), creates unified output folder ~/Downloads/Siphon/ (per-post bundles),
 # and builds /Applications/Siphon.app.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SIPHON_HOME="${SIPHON_HOME:-$HOME/Siphon}"
 OUTPUT_DIR="${SIPHON_OUTPUT_DIR:-${SIPHON_DOWNLOAD_DIR:-$HOME/Downloads/Siphon}}"
-VIDEOS_DIR="$OUTPUT_DIR/Videos"
-IMAGES_DIR="$OUTPUT_DIR/Images"
-TRANSCRIPTS_DIR="$OUTPUT_DIR/Transcripts"
 WX_DIR="$SIPHON_HOME/tools/wx_channels_download"
 CERT_DIR="$WX_DIR/certs"
 
 echo "==> Setting up Siphon engine in $SIPHON_HOME"
-echo "==> Unified output folder: $OUTPUT_DIR (Videos/ + Images/ + Transcripts/)"
-mkdir -p "$SIPHON_HOME"/{inbox,logs} "$CERT_DIR" "$VIDEOS_DIR" "$IMAGES_DIR" "$TRANSCRIPTS_DIR"
+echo "==> Unified output folder: $OUTPUT_DIR (one self-contained bundle folder per video/post)"
+mkdir -p "$SIPHON_HOME"/{inbox,logs} "$CERT_DIR" "$OUTPUT_DIR"
 
 # 1. Check prerequisites
 for bin in ffmpeg ffprobe uv swiftc openssl curl; do
@@ -80,7 +77,7 @@ fi
 # 5. Write wx_channels_download config.yaml if missing (Siphon.app keeps hook + Videos dir synced)
 if [[ ! -f "$WX_DIR/config.yaml" ]]; then
   sed \
-    -e "s|__DOWNLOAD_DIR__|$VIDEOS_DIR|g" \
+    -e "s|__DOWNLOAD_DIR__|$OUTPUT_DIR|g" \
     -e "s|__CERT_PEM__|$CERT_DIR/local_ca.pem|g" \
     -e "s|__CERT_KEY__|$CERT_DIR/local_ca.key|g" \
     "$SCRIPT_DIR/config/wx_channels.example.yaml" > "$WX_DIR/config.yaml"
@@ -92,5 +89,5 @@ fi
 
 echo ""
 echo "Done! Launch Siphon from Spotlight or /Applications/Siphon.app."
-echo "Unified output folder: $OUTPUT_DIR (Videos/ + Transcripts/) — changeable anytime inside Siphon."
+echo "Unified output folder: $OUTPUT_DIR (one bundle folder per video/post) — changeable anytime inside Siphon."
 echo "Note: On first WeChat Capture activation, macOS will ask to trust your private LocalWeChatProxyCA cert."
