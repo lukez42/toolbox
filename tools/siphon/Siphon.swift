@@ -2341,13 +2341,19 @@ class APIConfigPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 struct ProbedResolution {
     let id: String
     let label: String
+    let fps: Int
+    let isHDR: Bool
+    let estBytes: Int64
 }
 
 struct ProbedAudioLang {
     let code: String
     let label: String
+    let section: String
     let isOriginal: Bool
     let hasOfficialCC: Bool
+    let hasAutoCC: Bool
+    let useAutoCC: Bool
 }
 
 struct ProbedLinkInfo {
@@ -2357,8 +2363,13 @@ struct ProbedLinkInfo {
     let title: String
     let author: String
     let durationSec: Int
+    let maxFPS: Int
+    let isHDR: Bool
+    let chapterCount: Int
     let imageCount: Int
     let hashtagCount: Int
+    let officialCCCount: Int
+    let autoCCCount: Int
     let resolutions: [ProbedResolution]
     let audioLangs: [ProbedAudioLang]
 }
@@ -2437,7 +2448,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
     var probeProcess: Process?
     var probeSeq: Int = 0
     var activeResolutionChoices: [(id: String, label: String)] = []
-    var activeLangChoices: [(code: String, label: String, hasOfficialCC: Bool)] = []
+    var activeLangChoices: [(code: String, label: String, hasOfficialCC: Bool, useAutoCC: Bool)] = []
 
     // Captured Feed UI
     var feedHeaderLbl: NSTextField!
@@ -3130,7 +3141,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
         linkQualityPopup.font = NSFont.systemFont(ofSize: 11, weight: .medium)
         linkQualityPopup.target = self
         linkQualityPopup.action = #selector(handleLinkQualitySelection)
-        linkQualityPopup.toolTip = "Available video resolutions (auto-detected when link is pasted)"
+        linkQualityPopup.toolTip = "Detected resolutions with FPS, HDR, estimated size & Audio Only (M4A)"
         linkView.addSubview(linkQualityPopup)
 
         linkLangPopup = NSPopUpButton(frame: NSRect(x: 18 + halfW + 8, y: optY, width: halfW, height: 24), pullsDown: false)
@@ -3138,7 +3149,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
         linkLangPopup.font = NSFont.systemFont(ofSize: 11, weight: .medium)
         linkLangPopup.target = self
         linkLangPopup.action = #selector(handleLinkLangSelection)
-        linkLangPopup.toolTip = "Available audio tracks & official captions (auto-detected when link is pasted)"
+        linkLangPopup.toolTip = "Detected audio tracks, official captions & AI auto-captions"
         linkView.addSubview(linkLangPopup)
 
         let actionY = contentH - 144
@@ -3553,28 +3564,40 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
             ("1080", "1080p HD"),
             ("720", "720p HD"),
             ("480", "480p Compact"),
+            ("audio", "Audio Only (M4A)"),
         ]
         linkQualityPopup.removeAllItems()
-        for c in activeResolutionChoices { linkQualityPopup.addItem(withTitle: c.label) }
+        for (i, c) in activeResolutionChoices.enumerated() {
+            if c.id == "audio" {
+                linkQualityPopup.menu?.addItem(NSMenuItem.separator())
+            }
+            let item = NSMenuItem(title: c.label, action: nil, keyEquivalent: "")
+            item.tag = i
+            linkQualityPopup.menu?.addItem(item)
+        }
         linkQualityPopup.isEnabled = true
         if let idx = activeResolutionChoices.firstIndex(where: { $0.id == settings.preferred_resolution }) {
-            linkQualityPopup.selectItem(at: idx)
+            linkQualityPopup.selectItem(withTag: idx)
         } else {
-            linkQualityPopup.selectItem(at: 1)
+            linkQualityPopup.selectItem(withTag: 1)
         }
 
         activeLangChoices = [
-            ("en", "Audio/CC: English", false),
-            ("zh", "Audio/CC: Chinese", false),
-            ("original", "Audio: Original", false),
+            ("en", "Audio/CC: English", false, false),
+            ("zh", "Audio/CC: Chinese", false, false),
+            ("original", "Audio: Original", false, false),
         ]
         linkLangPopup.removeAllItems()
-        for c in activeLangChoices { linkLangPopup.addItem(withTitle: c.label) }
+        for (i, c) in activeLangChoices.enumerated() {
+            let item = NSMenuItem(title: c.label, action: nil, keyEquivalent: "")
+            item.tag = i
+            linkLangPopup.menu?.addItem(item)
+        }
         linkLangPopup.isEnabled = true
         if let idx = activeLangChoices.firstIndex(where: { $0.code == settings.preferred_lang }) {
-            linkLangPopup.selectItem(at: idx)
+            linkLangPopup.selectItem(withTag: idx)
         } else {
-            linkLangPopup.selectItem(at: 0)
+            linkLangPopup.selectItem(withTag: 0)
         }
 
         saveLinkBtn?.updateTitle("Save Media")
@@ -3587,13 +3610,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
             let pWord = info.imageCount == 1 ? "1 Photo" : "\(info.imageCount) Photos"
             activeResolutionChoices = [("best", pWord)]
             linkQualityPopup.removeAllItems()
-            linkQualityPopup.addItem(withTitle: "Photos · \(pWord)")
+            let rItem = NSMenuItem(title: "Photos · \(pWord)", action: nil, keyEquivalent: "")
+            rItem.tag = 0
+            linkQualityPopup.menu?.addItem(rItem)
+            linkQualityPopup.selectItem(withTag: 0)
             linkQualityPopup.isEnabled = false
 
             let tagHint = info.hashtagCount > 0 ? "Caption + \(info.hashtagCount) Tags" : "Post Caption"
-            activeLangChoices = [("original", tagHint, false)]
+            activeLangChoices = [("original", tagHint, false, false)]
             linkLangPopup.removeAllItems()
-            linkLangPopup.addItem(withTitle: tagHint)
+            let lItem = NSMenuItem(title: tagHint, action: nil, keyEquivalent: "")
+            lItem.tag = 0
+            linkLangPopup.menu?.addItem(lItem)
+            linkLangPopup.selectItem(withTag: 0)
             linkLangPopup.isEnabled = false
 
             saveLinkBtn?.updateTitle("Save Photos")
@@ -3601,61 +3630,95 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
             return
         }
 
-        // Video post: populate ONLY the real available resolutions on this video
+        // Video post: populate ONLY the real available resolutions (+ FPS & estimated size) + Audio Only (M4A)
         if !info.resolutions.isEmpty {
             activeResolutionChoices = info.resolutions.map { ($0.id, $0.label) }
             linkQualityPopup.removeAllItems()
-            for r in activeResolutionChoices { linkQualityPopup.addItem(withTitle: r.label) }
+            for (i, r) in activeResolutionChoices.enumerated() {
+                if r.id == "audio" && i > 0 {
+                    linkQualityPopup.menu?.addItem(NSMenuItem.separator())
+                }
+                let item = NSMenuItem(title: r.label, action: nil, keyEquivalent: "")
+                item.tag = i
+                linkQualityPopup.menu?.addItem(item)
+            }
             linkQualityPopup.isEnabled = activeResolutionChoices.count > 1
 
-            // Auto-select closest match to user's saved resolution preference
+            // Auto-select closest match to user's saved resolution preference (ignoring "audio")
             if settings.preferred_resolution == "best" {
-                linkQualityPopup.selectItem(at: 0)
+                linkQualityPopup.selectItem(withTag: 0)
             } else if let targetH = Int(settings.preferred_resolution) {
                 if let exact = activeResolutionChoices.firstIndex(where: { Int($0.id) == targetH }) {
-                    linkQualityPopup.selectItem(at: exact)
-                } else if let under = activeResolutionChoices.firstIndex(where: { (Int($0.id) ?? 9999) <= targetH }) {
-                    linkQualityPopup.selectItem(at: under)
+                    linkQualityPopup.selectItem(withTag: exact)
+                } else if let under = activeResolutionChoices.firstIndex(where: {
+                    if let h = Int($0.id) { return h <= targetH }
+                    return false
+                }) {
+                    linkQualityPopup.selectItem(withTag: under)
                 } else {
-                    linkQualityPopup.selectItem(at: 0)
+                    linkQualityPopup.selectItem(withTag: 0)
                 }
             } else {
-                linkQualityPopup.selectItem(at: 0)
+                linkQualityPopup.selectItem(withTag: 0)
             }
         } else {
             activeResolutionChoices = [("best", "Best Available")]
             linkQualityPopup.removeAllItems()
-            linkQualityPopup.addItem(withTitle: "Best Available")
+            let item = NSMenuItem(title: "Best Available", action: nil, keyEquivalent: "")
+            item.tag = 0
+            linkQualityPopup.menu?.addItem(item)
+            linkQualityPopup.selectItem(withTag: 0)
             linkQualityPopup.isEnabled = false
         }
 
-        // Populate ONLY the real audio & official caption tracks on this video
+        // Populate real audio tracks, official captions, and AI auto captions with clean menu separators
         if !info.audioLangs.isEmpty {
             activeLangChoices = info.audioLangs.map { a in
-                let badge = a.hasOfficialCC ? "\(a.label) · ⚡ CC" : a.label
-                return (a.code, badge, a.hasOfficialCC)
+                let badge: String
+                if a.hasOfficialCC {
+                    badge = "\(a.label) · ⚡ CC"
+                } else if a.useAutoCC {
+                    badge = "\(a.label) ⚡"
+                } else {
+                    badge = a.label
+                }
+                return (a.code, badge, a.hasOfficialCC, a.useAutoCC)
             }
             linkLangPopup.removeAllItems()
-            for c in activeLangChoices { linkLangPopup.addItem(withTitle: c.label) }
+            var lastSection = ""
+            for (i, a) in info.audioLangs.enumerated() {
+                if !lastSection.isEmpty && a.section != lastSection {
+                    linkLangPopup.menu?.addItem(NSMenuItem.separator())
+                }
+                lastSection = a.section
+                let item = NSMenuItem(title: activeLangChoices[i].label, action: nil, keyEquivalent: "")
+                item.tag = i
+                linkLangPopup.menu?.addItem(item)
+            }
             linkLangPopup.isEnabled = activeLangChoices.count > 1
 
-            // Auto-select preferred language if available on this video
+            // Auto-select preferred language (prefer audio/official CC over AI Auto CC by default)
             let pref = settings.preferred_lang
             if pref == "original" {
-                if let origIdx = info.audioLangs.firstIndex(where: { $0.isOriginal }) {
-                    linkLangPopup.selectItem(at: origIdx)
+                if let origIdx = info.audioLangs.firstIndex(where: { $0.isOriginal && !$0.useAutoCC }) {
+                    linkLangPopup.selectItem(withTag: origIdx)
                 } else {
-                    linkLangPopup.selectItem(at: 0)
+                    linkLangPopup.selectItem(withTag: 0)
                 }
+            } else if let prefIdx = activeLangChoices.firstIndex(where: { $0.code == pref && !$0.useAutoCC }) {
+                linkLangPopup.selectItem(withTag: prefIdx)
             } else if let prefIdx = activeLangChoices.firstIndex(where: { $0.code == pref }) {
-                linkLangPopup.selectItem(at: prefIdx)
+                linkLangPopup.selectItem(withTag: prefIdx)
             } else {
-                linkLangPopup.selectItem(at: 0)
+                linkLangPopup.selectItem(withTag: 0)
             }
         } else {
-            activeLangChoices = [("original", "Original Audio", false)]
+            activeLangChoices = [("original", "Original Audio", false, false)]
             linkLangPopup.removeAllItems()
-            linkLangPopup.addItem(withTitle: "Original Audio")
+            let item = NSMenuItem(title: "Original Audio", action: nil, keyEquivalent: "")
+            item.tag = 0
+            linkLangPopup.menu?.addItem(item)
+            linkLangPopup.selectItem(withTag: 0)
             linkLangPopup.isEnabled = false
         }
 
@@ -3663,8 +3726,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
     }
 
     func updateDynamicActionButtons() {
+        let chosenQuality = currentSelectedQuality()
         guard let info = probedLink else {
-            saveLinkBtn?.updateTitle("Save Media")
+            saveLinkBtn?.updateTitle(chosenQuality == "audio" ? "Save Audio" : "Save Media")
             asrLinkBtn?.updateTitle("Transcribe")
             return
         }
@@ -3673,32 +3737,40 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
             asrLinkBtn?.updateTitle("Copy Text")
             return
         }
-        saveLinkBtn?.updateTitle("Save Video")
-        let langIdx = linkLangPopup.indexOfSelectedItem
-        if langIdx >= 0 && langIdx < activeLangChoices.count && activeLangChoices[langIdx].hasOfficialCC {
-            asrLinkBtn?.updateTitle("Official CC ⚡")
+        saveLinkBtn?.updateTitle(chosenQuality == "audio" ? "Save Audio" : "Save Video")
+        let langTag = linkLangPopup.selectedTag()
+        if langTag >= 0 && langTag < activeLangChoices.count {
+            let choice = activeLangChoices[langTag]
+            if choice.hasOfficialCC {
+                asrLinkBtn?.updateTitle("Official CC ⚡")
+            } else if choice.useAutoCC {
+                asrLinkBtn?.updateTitle("Auto CC ⚡")
+            } else {
+                asrLinkBtn?.updateTitle("Transcribe")
+            }
         } else {
             asrLinkBtn?.updateTitle("Transcribe")
         }
     }
 
     @objc func handleLinkQualitySelection() {
-        let idx = linkQualityPopup.indexOfSelectedItem
-        guard idx >= 0 && idx < activeResolutionChoices.count else { return }
-        let chosenId = activeResolutionChoices[idx].id
+        let tag = linkQualityPopup.selectedTag()
+        guard tag >= 0 && tag < activeResolutionChoices.count else { return }
+        let chosenId = activeResolutionChoices[tag].id
         if probedLink == nil && ["best", "1080", "720", "480"].contains(chosenId) {
             settings.preferred_resolution = chosenId
             saveSettings()
             refreshUI()
         }
+        updateDynamicActionButtons()
     }
 
     @objc func handleLinkLangSelection() {
-        let idx = linkLangPopup.indexOfSelectedItem
-        guard idx >= 0 && idx < activeLangChoices.count else { return }
-        let chosenCode = activeLangChoices[idx].code
-        if probedLink == nil && ["en", "zh", "original"].contains(chosenCode) {
-            settings.preferred_lang = chosenCode
+        let tag = linkLangPopup.selectedTag()
+        guard tag >= 0 && tag < activeLangChoices.count else { return }
+        let chosen = activeLangChoices[tag]
+        if probedLink == nil && !chosen.useAutoCC && ["en", "zh", "original"].contains(chosen.code) {
+            settings.preferred_lang = chosen.code
             saveSettings()
             refreshUI()
         }
@@ -3706,19 +3778,27 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
     }
 
     func currentSelectedQuality() -> String {
-        let idx = linkQualityPopup?.indexOfSelectedItem ?? -1
-        if idx >= 0 && idx < activeResolutionChoices.count {
-            return activeResolutionChoices[idx].id
+        let tag = linkQualityPopup?.selectedTag() ?? -1
+        if tag >= 0 && tag < activeResolutionChoices.count {
+            return activeResolutionChoices[tag].id
         }
         return settings.preferred_resolution
     }
 
     func currentSelectedLang() -> String {
-        let idx = linkLangPopup?.indexOfSelectedItem ?? -1
-        if idx >= 0 && idx < activeLangChoices.count {
-            return activeLangChoices[idx].code
+        let tag = linkLangPopup?.selectedTag() ?? -1
+        if tag >= 0 && tag < activeLangChoices.count {
+            return activeLangChoices[tag].code
         }
         return settings.preferred_lang
+    }
+
+    func currentSelectedUseAutoCC() -> Bool {
+        let tag = linkLangPopup?.selectedTag() ?? -1
+        if tag >= 0 && tag < activeLangChoices.count {
+            return activeLangChoices[tag].useAutoCC
+        }
+        return false
     }
 
     func cancelActiveProbe() {
@@ -3806,20 +3886,34 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
                 let title = (obj["title"] as? String) ?? ""
                 let author = (obj["author"] as? String) ?? ""
                 let dur = (obj["duration"] as? NSNumber)?.intValue ?? 0
+                let maxFPS = (obj["max_fps"] as? NSNumber)?.intValue ?? 0
+                let isHDR = (obj["is_hdr"] as? Bool) == true
+                let chapterCount = (obj["chapter_count"] as? NSNumber)?.intValue ?? 0
                 let imgCount = (obj["image_count"] as? NSNumber)?.intValue ?? 0
                 let tagCount = (obj["hashtag_count"] as? NSNumber)?.intValue ?? 0
+                let officialCCList = (obj["caption_langs"] as? [String]) ?? []
+                let autoCCList = (obj["auto_caption_langs"] as? [String]) ?? []
 
                 let resList: [ProbedResolution] = ((obj["resolutions"] as? [[String: Any]]) ?? []).compactMap { d in
                     guard let id = d["id"] as? String, let lbl = d["label"] as? String else { return nil }
-                    return ProbedResolution(id: id, label: lbl)
+                    return ProbedResolution(
+                        id: id,
+                        label: lbl,
+                        fps: (d["fps"] as? NSNumber)?.intValue ?? 0,
+                        isHDR: (d["is_hdr"] as? Bool) == true,
+                        estBytes: (d["est_bytes"] as? NSNumber)?.int64Value ?? 0
+                    )
                 }
                 let langList: [ProbedAudioLang] = ((obj["audio_langs"] as? [[String: Any]]) ?? []).compactMap { d in
                     guard let code = d["code"] as? String, let lbl = d["label"] as? String else { return nil }
                     return ProbedAudioLang(
                         code: code,
                         label: lbl,
+                        section: (d["section"] as? String) ?? "audio",
                         isOriginal: (d["is_original"] as? Bool) == true,
-                        hasOfficialCC: (d["has_official_cc"] as? Bool) == true
+                        hasOfficialCC: (d["has_official_cc"] as? Bool) == true,
+                        hasAutoCC: (d["has_auto_cc"] as? Bool) == true,
+                        useAutoCC: (d["use_auto_cc"] as? Bool) == true
                     )
                 }
 
@@ -3830,22 +3924,48 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
                     title: title,
                     author: author,
                     durationSec: dur,
+                    maxFPS: maxFPS,
+                    isHDR: isHDR,
+                    chapterCount: chapterCount,
                     imageCount: imgCount,
                     hashtagCount: tagCount,
+                    officialCCCount: officialCCList.count,
+                    autoCCCount: autoCCList.count,
                     resolutions: resList,
                     audioLangs: langList
                 )
                 self.applyProbedLinkInfo(info)
 
+                // Concise, high-signal 1-line status; full title/author/chapters inside hover tooltip
                 var bits = [platform]
-                if !title.isEmpty { bits.append(String(title.prefix(34))) }
                 if mediaType == "images" {
                     bits.append("\(imgCount) photos")
-                } else if dur > 0 {
-                    bits.append(formatDuration(dur))
+                    if tagCount > 0 { bits.append("\(tagCount) tags") }
+                } else {
+                    if dur > 0 { bits.append(formatDuration(dur)) }
+                    if maxFPS > 0 { bits.append("\(maxFPS)fps") }
+                    if isHDR { bits.append("HDR") }
+                    if !officialCCList.isEmpty {
+                        bits.append("\(officialCCList.count) CC")
+                    } else if !autoCCList.isEmpty {
+                        bits.append("Auto CC")
+                    }
+                    if chapterCount > 0 { bits.append("\(chapterCount) ch") }
                 }
                 self.linkStatusLbl.stringValue = bits.joined(separator: " · ")
-                self.linkStatusLbl.toolTip = title
+
+                var tipLines: [String] = []
+                if !title.isEmpty { tipLines.append(title) }
+                var tipMeta: [String] = []
+                if !author.isEmpty { tipMeta.append(author) }
+                if dur > 0 { tipMeta.append(formatDuration(dur)) }
+                if maxFPS > 0 { tipMeta.append("\(maxFPS)fps max") }
+                if isHDR { tipMeta.append("HDR") }
+                if !officialCCList.isEmpty { tipMeta.append("\(officialCCList.count) Official CC") }
+                if !autoCCList.isEmpty { tipMeta.append("\(autoCCList.count) AI Auto CC") }
+                if chapterCount > 0 { tipMeta.append("\(chapterCount) Chapters") }
+                if !tipMeta.isEmpty { tipLines.append(tipMeta.joined(separator: " · ")) }
+                self.linkStatusLbl.toolTip = tipLines.joined(separator: "\n")
                 self.linkStatusLbl.textColor = ACCENT_TEAL
             }
         }
@@ -3917,6 +4037,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
         cancelActiveProbe()
         let chosenLang = currentSelectedLang()
         let chosenQuality = currentSelectedQuality()
+        let allowAutoCC = currentSelectedUseAutoCC()
         stateLock.lock()
         if linkBusy { stateLock.unlock(); return }
         linkBusy = true
@@ -3959,7 +4080,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
             let pythonBin = FileManager.default.isExecutableFile(atPath: VENV_PYTHON) ? VENV_PYTHON : "/usr/bin/python3"
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: pythonBin)
-            proc.arguments = [
+            var cliArgs = [
                 scriptURL.path,
                 rawText,
                 "--out", outRoot.path,
@@ -3967,6 +4088,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
                 "--lang", chosenLang,
                 "--quality", chosenQuality
             ]
+            if allowAutoCC {
+                cliArgs.append("--allow-auto-cc")
+            }
+            proc.arguments = cliArgs
             var env = ProcessInfo.processInfo.environment
             env["PATH"] = ENV_PATH
             env["PYTHONUNBUFFERED"] = "1"
@@ -4068,6 +4193,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
             let transcriptPath = (parsed?["transcript_path"] as? String) ?? ""
             let mediaType = (parsed?["media_type"] as? String) ?? "video"
             let usedOfficialSubs = (parsed?["used_official_subs"] as? Bool) == true
+            let usedAutoCC = (parsed?["used_auto_cc"] as? Bool) == true
             let subLang = (parsed?["sub_lang"] as? String) ?? ""
             let imageCount = (parsed?["image_count"] as? NSNumber)?.intValue ?? 0
             let hashtagCount = (parsed?["hashtag_count"] as? NSNumber)?.intValue ?? 0
@@ -4081,12 +4207,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
                 self.markSkipAutoTranscribe(path: filePath)
             }
 
+            let ccBadge = usedAutoCC ? "AI Auto" : "Official"
             var metaParts = [platform]
             if !author.isEmpty { metaParts.append(author) }
             if usedOfficialSubs {
-                metaParts.append("Official \(subLang.uppercased())")
+                metaParts.append("\(ccBadge) \(subLang.uppercased())")
             } else if mediaType == "images" {
                 metaParts.append(imageCount > 1 ? "\(imageCount) photos" : "1 photo")
+            } else if mediaType == "audio" && !andTranscribe {
+                metaParts.append("Audio M4A")
+                let durStr = formatDuration(durSec)
+                if !durStr.isEmpty { metaParts.append(durStr) }
             } else {
                 let durStr = formatDuration(durSec)
                 if !durStr.isEmpty { metaParts.append(durStr) }
@@ -4102,24 +4233,24 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
                 self.linkResultCard.isHidden = false
             }
 
-            // Case 1: YouTube official manual captions fast-path (bundled with post.md + metadata.json)
+            // Case 1: YouTube official or opt-in AI auto captions fast-path (bundled with post.md + metadata.json)
             if usedOfficialSubs && !transcriptPath.isEmpty {
                 let txt = (try? String(contentsOfFile: transcriptPath, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 if self.settings.auto_copy && !txt.isEmpty {
                     copyToClipboard(txt)
                 }
-                self.setStatus("Done · Official \(subLang.uppercased()) (\(txt.count) chars)")
+                self.setStatus("Done · \(ccBadge) \(subLang.uppercased()) (\(txt.count) chars)")
                 self.stateLock.lock()
                 self.activeTransferProgress = 1.0
                 self.stateLock.unlock()
                 Thread.sleep(forTimeInterval: 0.30)
                 self.setLinkProgress(
                     nil,
-                    status: self.settings.auto_copy ? "Done · Official \(subLang.uppercased()) captions + post bundled" : "Done · Official captions bundled",
+                    status: self.settings.auto_copy ? "Done · \(ccBadge) \(subLang.uppercased()) captions + post bundled" : "Done · \(ccBadge) captions bundled",
                     color: ACCENT_TEAL
                 )
                 notify(
-                    title: "Siphon · Official Captions Ready",
+                    title: "Siphon · \(ccBadge) Captions Ready",
                     subtitle: String(title.prefix(45)),
                     body: "\(txt.count) chars (\(subLang.uppercased())) · Bundled with post.md"
                 )
@@ -4178,7 +4309,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
                 notify(
                     title: "Siphon · \(platform) Bundled",
                     subtitle: String(title.prefix(45)),
-                    body: "Video + caption & hashtags saved in one folder"
+                    body: mediaType == "audio" ? "Audio (M4A) + caption & hashtags saved in one folder" : "Video + caption & hashtags saved in one folder"
                 )
             }
         }

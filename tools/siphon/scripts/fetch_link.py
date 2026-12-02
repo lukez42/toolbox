@@ -224,6 +224,27 @@ def format_timestamp(ts: Any) -> str:
     return ""
 
 
+def format_size_short(num_bytes: int | float | None) -> str:
+    if not num_bytes or num_bytes <= 0:
+        return ""
+    mb = float(num_bytes) / (1024.0 * 1024.0)
+    if mb >= 1024.0:
+        return f"{mb / 1024.0:.1f} GB"
+    if mb >= 10.0:
+        return f"{int(round(mb))} MB"
+    return f"{mb:.1f} MB"
+
+
+def estimate_format_bytes(fmt: dict[str, Any], duration_sec: float) -> int:
+    sz = fmt.get("filesize") or fmt.get("filesize_approx")
+    if sz and int(sz) > 0:
+        return int(sz)
+    tbr = fmt.get("tbr") or fmt.get("vbr") or fmt.get("abr")
+    if tbr and duration_sec > 0:
+        return int(float(tbr) * 1000.0 / 8.0 * float(duration_sec))
+    return 0
+
+
 def write_post_bundle_meta(
     bundle_dir: Path,
     *,
@@ -232,6 +253,7 @@ def write_post_bundle_meta(
     title: str,
     original_title: str = "",
     author: str = "",
+    channel_url: str = "",
     caption: str = "",
     hashtags: list[str] | None = None,
     published_at: str = "",
@@ -240,6 +262,8 @@ def write_post_bundle_meta(
     media_type: str = "",
     media_files: list[str] | None = None,
     transcript_file: str = "",
+    tech_meta: dict[str, Any] | None = None,
+    chapters: list[dict[str, Any]] | None = None,
 ) -> tuple[Path, Path]:
     """Writes human-readable `post.md` and structured `metadata.json` into the post's bundle folder,
     merging cleanly with any existing `metadata.json` (e.g. when Transcribe runs after Save Media)."""
@@ -262,9 +286,18 @@ def write_post_bundle_meta(
     if not clean_stats and isinstance(existing.get("stats"), dict):
         clean_stats = existing["stats"]
 
+    clean_tech = {k: v for k, v in (tech_meta or {}).items() if v not in (None, "", 0)}
+    if isinstance(existing.get("tech"), dict):
+        merged_tech = dict(existing["tech"])
+        merged_tech.update(clean_tech)
+        clean_tech = merged_tech
+
+    clean_chapters = chapters if chapters else list(existing.get("chapters") or [])
+
     final_caption = caption.strip() if caption.strip() else (existing.get("caption") or "")
     final_transcript = transcript_file or (existing.get("transcript_file") or "")
     final_published = published_at or (existing.get("published_at") or "")
+    final_channel_url = channel_url or (existing.get("channel_url") or "")
     final_orig_title = original_title or (existing.get("original_title") or "")
     if final_orig_title == title:
         final_orig_title = ""
@@ -275,12 +308,15 @@ def write_post_bundle_meta(
         "title": title or existing.get("title") or bundle_dir.name,
         "original_title": final_orig_title,
         "author": author or existing.get("author") or "",
+        "channel_url": final_channel_url,
         "published_at": final_published,
         "duration_sec": duration_sec or existing.get("duration_sec") or 0,
         "media_type": media_type or existing.get("media_type") or "",
         "caption": final_caption,
         "hashtags": clean_tags,
         "stats": clean_stats,
+        "tech": clean_tech,
+        "chapters": clean_chapters,
         "media_files": merged_files,
         "transcript_file": final_transcript,
         "saved_at": datetime.datetime.now().isoformat(timespec="seconds"),
@@ -292,7 +328,10 @@ def write_post_bundle_meta(
     if meta["original_title"]:
         md_lines.append(f"- **Original Title:** {meta['original_title']}")
     if meta["author"]:
-        md_lines.append(f"- **Author:** {meta['author']}")
+        if final_channel_url:
+            md_lines.append(f"- **Author:** [{meta['author']}]({final_channel_url})")
+        else:
+            md_lines.append(f"- **Author:** {meta['author']}")
     md_lines.append(f"- **Platform:** {platform.capitalize()}")
     if meta["url"]:
         md_lines.append(f"- **Source:** {meta['url']}")
@@ -303,6 +342,21 @@ def write_post_bundle_meta(
         h, m = divmod(m, 60)
         dur_str = f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
         md_lines.append(f"- **Duration:** {dur_str}")
+    if clean_tech:
+        tech_bits = []
+        if clean_tech.get("resolution"):
+            tech_bits.append(str(clean_tech["resolution"]))
+        if clean_tech.get("fps"):
+            tech_bits.append(f"{clean_tech['fps']}fps")
+        if clean_tech.get("dynamic_range") and str(clean_tech["dynamic_range"]).upper() != "SDR":
+            tech_bits.append(str(clean_tech["dynamic_range"]))
+        if clean_tech.get("vcodec"):
+            tech_bits.append(str(clean_tech["vcodec"]))
+        if clean_tech.get("file_size"):
+            tech_bits.append(str(clean_tech["file_size"]))
+        if tech_bits:
+            media_lbl = "Audio" if meta["media_type"] == "audio" else "Video"
+            md_lines.append(f"- **{media_lbl}:** {' · '.join(tech_bits)}")
     if clean_stats:
         stat_bits = [f"{k.replace('_', ' ').title()}: {v}" for k, v in clean_stats.items()]
         md_lines.append(f"- **Stats:** {' · '.join(stat_bits)}")
@@ -310,6 +364,15 @@ def write_post_bundle_meta(
         md_lines.append(f"- **Hashtags:** {' '.join(clean_tags)}")
     if merged_files:
         md_lines.append(f"- **Files:** {', '.join(merged_files)}")
+
+    if clean_chapters:
+        md_lines.extend(["", "## Chapters", ""])
+        for ch in clean_chapters[:40]:
+            st = int(float(ch.get("start_time") or 0))
+            m, s = divmod(st, 60)
+            h, m = divmod(m, 60)
+            ts = f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+            md_lines.append(f"- `{ts}` {ch.get('title') or ''}")
 
     if final_caption:
         md_lines.extend(["", "## Caption / Description", "", final_caption])
@@ -552,10 +615,12 @@ def try_fetch_official_captions(
     platform: str,
     out_root: Path,
     preferred_lang: str,
+    allow_auto_cc: bool = False,
 ) -> dict[str, Any] | None:
-    """Fast-path: downloads official creator-uploaded YouTube captions + post metadata into the bundle folder."""
+    """Fast-path: downloads official creator-uploaded YouTube captions (or AI auto-captions when
+    explicitly requested via --allow-auto-cc) + post metadata into the bundle folder."""
     ytdlp = find_bin("yt-dlp")
-    emit("STATUS", "Checking official captions…")
+    emit("STATUS", "Checking official captions…" if not allow_auto_cc else "Fetching AI captions…")
     emit("PROGRESS", 18)
 
     lang_code = preferred_lang.strip().lower()
@@ -581,12 +646,20 @@ def try_fetch_official_captions(
         return None
 
     subtitles = info.get("subtitles") or {}
+    auto_subs = info.get("automatic_captions") or {}
     video_lang = info.get("language") or ""
+
+    used_auto = False
     matched_key = match_official_sub_lang(subtitles, preferred_lang, video_lang)
+    source_dict = subtitles
+    if not matched_key and allow_auto_cc:
+        matched_key = match_official_sub_lang(auto_subs, preferred_lang, video_lang)
+        source_dict = auto_subs
+        used_auto = True
     if not matched_key:
         return None
 
-    tracks = subtitles.get(matched_key) or []
+    tracks = source_dict.get(matched_key) or []
     if not isinstance(tracks, list) or not tracks:
         return None
 
@@ -599,7 +672,8 @@ def try_fetch_official_captions(
     if not candidates:
         return None
 
-    emit("STATUS", f"Downloading official {matched_key} captions…")
+    cc_kind = "AI auto" if used_auto else "official"
+    emit("STATUS", f"Downloading {cc_kind} {matched_key} captions…")
     emit("PROGRESS", 55)
     raw_text = ""
     cues: list[tuple[str, str, str]] = []
@@ -665,6 +739,7 @@ def try_fetch_official_captions(
         title=display_title,
         original_title=orig_title,
         author=author,
+        channel_url=info.get("channel_url") or info.get("uploader_url") or "",
         caption=caption,
         hashtags=hashtags,
         published_at=format_timestamp(info.get("upload_date")),
@@ -672,6 +747,7 @@ def try_fetch_official_captions(
         stats=stats,
         media_type="captions",
         transcript_file=txt_path.name,
+        chapters=info.get("chapters") or [],
     )
 
     emit("PROGRESS", 100)
@@ -680,6 +756,7 @@ def try_fetch_official_captions(
         "platform": platform,
         "media_type": "captions",
         "used_official_subs": True,
+        "used_auto_cc": used_auto,
         "sub_lang": matched_key,
         "title": display_title,
         "author": author,
@@ -830,8 +907,10 @@ def fetch_douyin(url: str, out_root: Path, mode: str, quality: str = "1080") -> 
     video = detail_data.get("video") or {}
     dur_ms = video.get("duration") or 0
     duration_sec = int(dur_ms / 1000) if dur_ms > 1000 else int(dur_ms)
+    effective_mode = "audio" if quality == "audio" else mode
 
     video_urls: list[str] = []
+    chosen_w, chosen_h, chosen_fps = int(video.get("width") or 0), int(video.get("height") or 0), 0
     bit_rates = video.get("bit_rate") or []
     if isinstance(bit_rates, list) and bit_rates:
         max_h = int(quality) if quality.isdigit() else 99999
@@ -839,10 +918,20 @@ def fetch_douyin(url: str, out_root: Path, mode: str, quality: str = "1080") -> 
             pa = b.get("play_addr") or {}
             w = int(pa.get("width") or 0)
             h = int(pa.get("height") or 0)
-            return min(w, h) if (w and h) else (h or w)
+            return canonical_resolution_tier(w, h)
+        def br_fps(b: dict[str, Any]) -> int:
+            try:
+                return int(round(float(b.get("FPS") or b.get("fps") or 0)))
+            except Exception:
+                return 0
         matching = [b for b in bit_rates if br_height(b) == 0 or br_height(b) <= max_h]
         pool = matching if matching else bit_rates
-        sorted_br = sorted(pool, key=lambda b: (br_height(b), b.get("bit_rate", 0)), reverse=True)
+        sorted_br = sorted(pool, key=lambda b: (br_height(b), br_fps(b), b.get("bit_rate", 0)), reverse=True)
+        if sorted_br:
+            pa0 = sorted_br[0].get("play_addr") or {}
+            chosen_w = int(pa0.get("width") or chosen_w)
+            chosen_h = int(pa0.get("height") or chosen_h)
+            chosen_fps = br_fps(sorted_br[0])
         for br in sorted_br:
             for u in ((br.get("play_addr") or {}).get("url_list") or []):
                 video_urls.append(u.replace("playwm", "play"))
@@ -854,17 +943,50 @@ def fetch_douyin(url: str, out_root: Path, mode: str, quality: str = "1080") -> 
         raise RuntimeError("No downloadable Douyin video or images found.")
 
     emit("STATUS", f"Downloading {title[:32]}…")
-    dest = bundle_dir / f"{title}.mp4"
+    dl_dest = bundle_dir / (f".{title}_tmp.mp4" if effective_mode == "audio" else f"{title}.mp4")
     last_err: Exception | None = None
     for cand_url in video_urls[:5]:
         try:
-            download_stream(cand_url, dest, headers)
+            download_stream(cand_url, dl_dest, headers)
             last_err = None
             break
         except Exception as exc:
             last_err = exc
     if last_err is not None:
         raise RuntimeError(f"Douyin download failed: {last_err}")
+
+    dest = dl_dest
+    if effective_mode == "audio":
+        emit("STATUS", "Extracting M4A audio…")
+        audio_dest = bundle_dir / f"{title}.m4a"
+        ffmpeg = find_bin("ffmpeg")
+        try:
+            r = subprocess.run(
+                [ffmpeg, "-y", "-i", str(dl_dest), "-vn", "-c:a", "aac", "-b:a", "192k", str(audio_dest)],
+                capture_output=True, text=True, timeout=120,
+            )
+            if r.returncode == 0 and audio_dest.exists() and audio_dest.stat().st_size > 1024:
+                dl_dest.unlink(missing_ok=True)
+                dest = audio_dest
+            else:
+                final_mp4 = bundle_dir / f"{title}.mp4"
+                dl_dest.rename(final_mp4)
+                dest = final_mp4
+        except Exception:
+            final_mp4 = bundle_dir / f"{title}.mp4"
+            if dl_dest.exists():
+                dl_dest.rename(final_mp4)
+            dest = final_mp4
+
+    tech_meta: dict[str, Any] = {}
+    if effective_mode != "audio" and chosen_w and chosen_h:
+        tech_meta["resolution"] = f"{chosen_w}x{chosen_h}"
+    if effective_mode != "audio" and chosen_fps:
+        tech_meta["fps"] = chosen_fps
+    try:
+        tech_meta["file_size"] = format_size_short(dest.stat().st_size)
+    except Exception:
+        pass
 
     md_path, _ = write_post_bundle_meta(
         bundle_dir,
@@ -877,14 +999,15 @@ def fetch_douyin(url: str, out_root: Path, mode: str, quality: str = "1080") -> 
         published_at=published_at,
         duration_sec=duration_sec,
         stats=stats,
-        media_type="video",
+        media_type="audio" if effective_mode == "audio" else "video",
         media_files=[dest.name],
+        tech_meta=tech_meta,
     )
 
     return {
         "ok": True,
         "platform": "douyin",
-        "media_type": "video",
+        "media_type": "audio" if effective_mode == "audio" else "video",
         "hashtag_count": len(hashtags),
         "title": title,
         "author": author,
@@ -1124,10 +1247,14 @@ def fetch_ytdlp(
     mode: str,
     preferred_lang: str = "en",
     quality: str = "1080",
+    allow_auto_cc: bool = False,
 ) -> dict[str, Any]:
-    # Fast-path: YouTube official creator-uploaded captions skip audio download & ASR completely
+    # Support "audio" selected directly from the Resolution dropdown (Audio Only M4A)
+    effective_mode = "audio" if quality == "audio" else mode
+
+    # Fast-path: YouTube official (or explicitly requested AI auto) captions skip audio download & ASR
     if mode == "audio" and platform == "youtube":
-        sub_res = try_fetch_official_captions(url, platform, out_root, preferred_lang)
+        sub_res = try_fetch_official_captions(url, platform, out_root, preferred_lang, allow_auto_cc=allow_auto_cc)
         if sub_res is not None:
             return sub_res
         emit("STATUS", "No official captions · downloading audio…")
@@ -1180,7 +1307,7 @@ def fetch_ytdlp(
     elif platform == "bilibili":
         cmd += ["--http-chunk-size", "10M"]
 
-    if mode == "audio":
+    if effective_mode == "audio":
         if use_lang_filter:
             fmt = f"ba[language^={lang_code}][ext=m4a]/ba[language^={lang_code}]/bestaudio[ext=m4a]/bestaudio/best"
         else:
@@ -1188,9 +1315,8 @@ def fetch_ytdlp(
         cmd += ["-f", fmt, "-x", "--audio-format", "m4a"]
     else:
         h_cap = quality_cap_filter(quality)
-        # Prioritize exact resolution first, then HDR10/HLG over SDR, then native MP4+M4A container
-        # (Never force avc1/H.264 above resolution — YouTube 2K/4K/HDR streams are AV1/VP9 only!)
-        cmd += ["-S", "res,hdr:12,ext:mp4:m4a"]
+        # Prioritize exact resolution first, then HDR10/HLG, then highest FPS (60/120fps), then native MP4+M4A
+        cmd += ["-S", "res,hdr:12,fps,ext:mp4:m4a"]
         if use_lang_filter:
             fmt = (
                 f"bv*{h_cap}+ba[language^={lang_code}][ext=m4a]/"
@@ -1218,7 +1344,7 @@ def fetch_ytdlp(
     err_lines: list[str] = []
     warn_lines: list[str] = []
     stream_idx = 0
-    is_two_stream = (mode == "video")
+    is_two_stream = (effective_mode == "video")
     last_emitted_pct = -1
 
     try:
@@ -1315,8 +1441,32 @@ def fetch_ytdlp(
             dest_file.unlink()
         shutil.move(str(src_file), str(dest_file))
 
-        if mode == "video" and not has_audio_stream(str(dest_file)):
+        if effective_mode == "video" and not has_audio_stream(str(dest_file)):
             emit("STATUS", "Warning: source video has no audio stream")
+
+        # Extract rich technical metadata from yt-dlp .info.json + saved file size
+        tech_meta: dict[str, Any] = {}
+        if effective_mode == "video":
+            w = int(info_data.get("width") or 0)
+            h = int(info_data.get("height") or 0)
+            if w and h:
+                tech_meta["resolution"] = f"{w}x{h}"
+            fps_val = info_data.get("fps")
+            if fps_val:
+                try:
+                    tech_meta["fps"] = int(round(float(fps_val)))
+                except Exception:
+                    pass
+            dyn = (info_data.get("dynamic_range") or "").strip()
+            if dyn and dyn.upper() != "SDR":
+                tech_meta["dynamic_range"] = dyn
+            vcodec = (info_data.get("vcodec") or "").strip()
+            if vcodec and vcodec != "none":
+                tech_meta["vcodec"] = vcodec.split(".")[0]
+        try:
+            tech_meta["file_size"] = format_size_short(dest_file.stat().st_size)
+        except Exception:
+            pass
 
         md_path, _ = write_post_bundle_meta(
             bundle_dir,
@@ -1325,20 +1475,23 @@ def fetch_ytdlp(
             title=display_title,
             original_title=orig_title,
             author=final_author,
+            channel_url=(info_data.get("channel_url") or info_data.get("uploader_url") or ""),
             caption=caption,
             hashtags=hashtags,
             published_at=published_at,
             duration_sec=final_dur,
             stats=stats,
-            media_type="audio" if mode == "audio" else "video",
+            media_type="audio" if effective_mode == "audio" else "video",
             media_files=[dest_file.name],
+            tech_meta=tech_meta,
+            chapters=info_data.get("chapters") or [],
         )
 
         emit("PROGRESS", 100)
         return {
             "ok": True,
             "platform": platform,
-            "media_type": "audio" if mode == "audio" else "video",
+            "media_type": "audio" if effective_mode == "audio" else "video",
             "hashtag_count": len(hashtags),
             "title": display_title,
             "author": final_author,
@@ -1451,13 +1604,21 @@ def canonical_resolution_tier(w: int, h: int, format_note: str = "") -> int:
     return normalize_height_bucket(short_edge)
 
 
-def resolution_label(h: int, is_hdr: bool = False) -> str:
+def resolution_label(h: int, is_hdr: bool = False, fps: int = 0, est_bytes: int = 0) -> str:
     hdr = " HDR" if is_hdr else ""
     if h >= 2160:
-        return f"4K{hdr} ({h}p)"
-    if h >= 1440:
-        return f"2K{hdr} ({h}p)"
-    return f"{h}p{hdr}"
+        base = f"4K{hdr}"
+    elif h >= 1440:
+        base = f"2K{hdr}"
+    else:
+        base = f"{h}p{hdr}"
+    parts = [base]
+    if fps and fps > 0:
+        parts.append(f"{fps}fps")
+    sz = format_size_short(est_bytes)
+    if sz:
+        parts.append(sz)
+    return " · ".join(parts)
 
 
 def normalize_height_bucket(h: int) -> int:
@@ -1496,25 +1657,64 @@ def probe_ytdlp(url: str, platform: str, preferred_lang: str = "en") -> dict[str
     author = info.get("uploader") or info.get("channel") or ""
     duration_sec = int(float(info.get("duration") or 0))
 
-    # Extract REAL available video resolutions (descending, deduplicated, ultrawide & HDR aware)
-    tier_hdr: dict[int, bool] = {}
+    # Extract REAL available video resolutions (descending, deduplicated, ultrawide, HDR, FPS & file-size aware)
+    # Match `-S "res,hdr:12,fps,ext:mp4:m4a"` selection priority so estimated file size matches actual download!
+    tier_best: dict[int, dict[str, Any]] = {}
     audio_map: dict[str, dict[str, Any]] = {}
+    best_audio_score: tuple[int, float, int] = (-1, -1.0, 0)
+    best_audio_bytes = 0
+    global_max_fps = 0
+    global_is_hdr = False
+
     formats = info.get("formats") or []
     for f in formats:
         if not isinstance(f, dict):
             continue
         vcodec = f.get("vcodec") or "none"
         acodec = f.get("acodec") or "none"
+        ext = (f.get("ext") or "").lower()
+        est_b = estimate_format_bytes(f, float(duration_sec))
+
         if vcodec != "none":
             w = int(f.get("width") or 0)
             h = int(f.get("height") or 0)
             fnote = f.get("format_note") or ""
             dyn = (f.get("dynamic_range") or "").upper()
             is_hdr = ("HDR" in fnote.upper()) or (dyn != "" and dyn != "SDR")
+            try:
+                fps_int = int(round(float(f.get("fps") or 0)))
+            except Exception:
+                fps_int = 0
             tier = canonical_resolution_tier(w, h, fnote)
             if tier >= 240:
-                tier_hdr[tier] = tier_hdr.get(tier, False) or is_hdr
+                if fps_int > global_max_fps:
+                    global_max_fps = fps_int
+                if is_hdr:
+                    global_is_hdr = True
+                # Rank: HDR > FPS > MP4 container > bitrate/size
+                score = (1 if is_hdr else 0, fps_int, 1 if ext == "mp4" else 0, est_b)
+                prev = tier_best.get(tier)
+                if prev is None or score > prev["score"]:
+                    tier_best[tier] = {
+                        "score": score,
+                        "is_hdr": is_hdr,
+                        "fps": fps_int,
+                        "v_bytes": est_b,
+                        "needs_audio": (acodec == "none"),
+                    }
+                else:
+                    if is_hdr:
+                        prev["is_hdr"] = True
+                    if fps_int > prev["fps"]:
+                        prev["fps"] = fps_int
+
         if acodec != "none":
+            if vcodec == "none":
+                abr = float(f.get("abr") or f.get("tbr") or 0.0)
+                a_score = (1 if ext == "m4a" else 0, abr, est_b)
+                if a_score > best_audio_score:
+                    best_audio_score = a_score
+                    best_audio_bytes = est_b
             lang_raw = (f.get("language") or "").strip().lower()
             fnote = (f.get("format_note") or "").lower()
             is_orig = ("original" in fnote) or ("default" in fnote)
@@ -1529,12 +1729,29 @@ def probe_ytdlp(url: str, platform: str, preferred_lang: str = "en") -> dict[str
                 elif is_orig:
                     audio_map[base]["is_original"] = True
 
-    resolutions = [
-        {"id": str(h), "label": resolution_label(h, tier_hdr.get(h, False))}
-        for h in sorted(tier_hdr.keys(), reverse=True)
-    ]
+    resolutions: list[dict[str, Any]] = []
+    for h in sorted(tier_best.keys(), reverse=True):
+        tb = tier_best[h]
+        total_b = tb["v_bytes"] + (best_audio_bytes if (tb["v_bytes"] > 0 and tb["needs_audio"]) else 0)
+        resolutions.append({
+            "id": str(h),
+            "label": resolution_label(h, tb["is_hdr"], tb["fps"], total_b),
+            "fps": tb["fps"],
+            "is_hdr": tb["is_hdr"],
+            "est_bytes": total_b,
+        })
 
-    # Official creator-uploaded subtitles ONLY (never automatic_captions)
+    # Always append Audio Only (M4A) right inside the Resolution dropdown for 1-click extraction
+    audio_sz = format_size_short(best_audio_bytes)
+    resolutions.append({
+        "id": "audio",
+        "label": f"Audio Only (M4A) · {audio_sz}" if audio_sz else "Audio Only (M4A)",
+        "fps": 0,
+        "is_hdr": False,
+        "est_bytes": best_audio_bytes,
+    })
+
+    # Official creator-uploaded subtitles
     subtitles = info.get("subtitles") or {}
     sub_bases: set[str] = set()
     caption_langs: list[str] = []
@@ -1547,12 +1764,45 @@ def probe_ytdlp(url: str, platform: str, preferred_lang: str = "en") -> dict[str
                 sub_bases.add(base)
                 caption_langs.append(base)
 
-    # Mark original language from video metadata if not already marked
+    # Video native language
     vlang = (info.get("language") or "").strip().lower().split("-")[0]
     if vlang and vlang in audio_map and not any(v["is_original"] for v in audio_map.values()):
         audio_map[vlang]["is_original"] = True
 
-    # Build clean sorted audio_langs list (prioritize EN, ZH, Original, then rest)
+    # AI Auto-Generated Captions (filtered to avoid 150+ auto-translate clones!)
+    auto_subs = info.get("automatic_captions") or {}
+    auto_bases: list[str] = []
+    auto_base_set: set[str] = set()
+    if isinstance(auto_subs, dict):
+        valid_auto_keys = [k for k in auto_subs.keys() if k and not k.lower().startswith("live_chat")]
+        # Detect native `*-orig` speech tracks first
+        orig_auto_bases: list[str] = []
+        for k in valid_auto_keys:
+            if k.lower().endswith("-orig"):
+                b = k.lower().split("-")[0]
+                if b not in orig_auto_bases:
+                    orig_auto_bases.append(b)
+        if len(valid_auto_keys) <= 6:
+            cand_bases = orig_auto_bases + [k.lower().split("-")[0] for k in valid_auto_keys]
+        else:
+            # Keep native `*-orig`, video native lang, English, and Chinese (skip 150+ machine translations)
+            allowed = set(orig_auto_bases) | {"en", "zh"}
+            if vlang:
+                allowed.add(vlang)
+            cand_bases = orig_auto_bases + [
+                k.lower().split("-")[0]
+                for k in valid_auto_keys
+                if k.lower().split("-")[0] in allowed
+            ]
+        for b in cand_bases:
+            if b and b not in auto_base_set:
+                auto_base_set.add(b)
+                auto_bases.append(b)
+
+    # Build clean 3-section audio_langs list:
+    # 1. Audio tracks (with Official CC badge if available; otherwise MLX/Cloud ASR)
+    # 2. Additional Official Captions (every remaining creator subtitle language)
+    # 3. AI Auto Captions (explicit opt-in fast path via --allow-auto-cc)
     audio_langs: list[dict[str, Any]] = []
     if audio_map:
         def sort_key(item: dict[str, Any]) -> tuple[int, str]:
@@ -1568,35 +1818,60 @@ def probe_ytdlp(url: str, platform: str, preferred_lang: str = "en") -> dict[str
         for item in sorted(audio_map.values(), key=sort_key):
             c = item["code"]
             has_cc = c in sub_bases
+            has_auto = c in auto_base_set
             lbl = f"{item['label']} (Orig)" if item["is_original"] else item["label"]
             audio_langs.append({
                 "code": "original" if (item["is_original"] and len(audio_map) == 1) else c,
                 "label": lbl,
+                "section": "audio",
                 "is_original": item["is_original"],
                 "has_official_cc": has_cc,
+                "has_auto_cc": has_auto,
+                "use_auto_cc": False,
             })
     else:
-        # Single-track platform (e.g. Bilibili or single-language video)
         orig_label = f"{human_lang_name(vlang)} (Orig)" if vlang else "Original"
         audio_langs.append({
             "code": "original",
             "label": orig_label,
+            "section": "audio",
             "is_original": True,
             "has_official_cc": bool(vlang and vlang in sub_bases),
+            "has_auto_cc": bool(vlang and vlang in auto_base_set),
+            "use_auto_cc": False,
         })
 
-    # Include any extra official caption-only languages (e.g. Chinese official subs on an English video)
-    audio_codes = {a["code"] for a in audio_langs}
-    for cc_code in ("en", "zh"):
-        if cc_code in sub_bases and cc_code not in audio_codes:
-            audio_langs.append({
-                "code": cc_code,
-                "label": f"{human_lang_name(cc_code)} (CC Only)",
-                "is_original": False,
-                "has_official_cc": True,
-            })
+    # Section 2: ALL additional official caption languages not already represented as audio tracks
+    covered_official = {a["code"] for a in audio_langs if a["has_official_cc"]}
+    if vlang and any(a["code"] == "original" and a["has_official_cc"] for a in audio_langs):
+        covered_official.add(vlang)
+    extra_official = [c for c in caption_langs if c not in covered_official]
+    extra_official.sort(key=lambda c: (0 if c == "en" else (1 if c == "zh" else 2), human_lang_name(c)))
+    for cc_code in extra_official:
+        audio_langs.append({
+            "code": cc_code,
+            "label": human_lang_name(cc_code),
+            "section": "official_cc",
+            "is_original": False,
+            "has_official_cc": True,
+            "has_auto_cc": cc_code in auto_base_set,
+            "use_auto_cc": False,
+        })
+
+    # Section 3: AI Auto-Generated Captions (explicit opt-in so user can choose Auto CC ⚡ vs MLX/Cloud ASR)
+    for auto_code in auto_bases:
+        audio_langs.append({
+            "code": auto_code,
+            "label": f"{human_lang_name(auto_code)} · Auto CC",
+            "section": "auto_cc",
+            "is_original": False,
+            "has_official_cc": False,
+            "has_auto_cc": True,
+            "use_auto_cc": True,
+        })
 
     _, hashtags = clean_caption_and_hashtags(info.get("description") or "", info.get("tags") or [])
+    chapters = info.get("chapters") or []
     return {
         "ok": True,
         "probe": True,
@@ -1605,11 +1880,16 @@ def probe_ytdlp(url: str, platform: str, preferred_lang: str = "en") -> dict[str
         "title": title,
         "author": author,
         "duration": duration_sec,
+        "max_fps": global_max_fps,
+        "is_hdr": global_is_hdr,
+        "chapter_count": len(chapters) if isinstance(chapters, list) else 0,
+        "views": int(info.get("view_count") or 0),
         "image_count": 0,
         "hashtag_count": len(hashtags),
         "resolutions": resolutions,
         "audio_langs": audio_langs,
         "caption_langs": caption_langs,
+        "auto_caption_langs": auto_bases,
     }
 
 
@@ -1678,20 +1958,54 @@ def probe_douyin(url: str) -> dict[str, Any]:
     video = detail_data.get("video") or {}
     dur_ms = video.get("duration") or 0
     duration_sec = int(dur_ms / 1000) if dur_ms > 1000 else int(dur_ms)
-    heights: set[int] = set()
+    tier_best: dict[int, dict[str, Any]] = {}
+    global_max_fps = 0
     for br in (video.get("bit_rate") or []):
-        pa = (br.get("play_addr") or {}) if isinstance(br, dict) else {}
+        if not isinstance(br, dict):
+            continue
+        pa = br.get("play_addr") or {}
         w = int(pa.get("width") or 0)
         h = int(pa.get("height") or 0)
         tier = canonical_resolution_tier(w, h)
+        try:
+            fps_int = int(round(float(br.get("FPS") or br.get("fps") or 0)))
+        except Exception:
+            fps_int = 0
+        sz = int(pa.get("data_size") or 0)
         if tier >= 240:
-            heights.add(tier)
-    if not heights:
+            if fps_int > global_max_fps:
+                global_max_fps = fps_int
+            score = (fps_int, int(br.get("bit_rate") or 0), sz)
+            prev = tier_best.get(tier)
+            if prev is None or score > prev["score"]:
+                tier_best[tier] = {"score": score, "fps": fps_int, "bytes": sz}
+            elif fps_int > prev["fps"]:
+                prev["fps"] = fps_int
+    if not tier_best:
         w = int(video.get("width") or 0)
         h = int(video.get("height") or 0)
         tier = canonical_resolution_tier(w, h)
+        sz = int((video.get("play_addr") or {}).get("data_size") or 0)
         if tier >= 240:
-            heights.add(tier)
+            tier_best[tier] = {"score": (0, 0, sz), "fps": 0, "bytes": sz}
+
+    resolutions = [
+        {
+            "id": str(h),
+            "label": resolution_label(h, False, tier_best[h]["fps"], tier_best[h]["bytes"]),
+            "fps": tier_best[h]["fps"],
+            "is_hdr": False,
+            "est_bytes": tier_best[h]["bytes"],
+        }
+        for h in sorted(tier_best.keys(), reverse=True)
+    ]
+    resolutions.append({
+        "id": "audio",
+        "label": "Audio Only (M4A)",
+        "fps": 0,
+        "is_hdr": False,
+        "est_bytes": 0,
+    })
 
     return {
         "ok": True,
@@ -1701,11 +2015,23 @@ def probe_douyin(url: str) -> dict[str, Any]:
         "title": title,
         "author": author,
         "duration": duration_sec,
+        "max_fps": global_max_fps,
+        "is_hdr": False,
+        "chapter_count": 0,
         "image_count": 0,
         "hashtag_count": len(hashtags),
-        "resolutions": [{"id": str(h), "label": resolution_label(h)} for h in sorted(heights, reverse=True)],
-        "audio_langs": [{"code": "original", "label": "Original", "is_original": True, "has_official_cc": False}],
+        "resolutions": resolutions,
+        "audio_langs": [{
+            "code": "original",
+            "label": "Original",
+            "section": "audio",
+            "is_original": True,
+            "has_official_cc": False,
+            "has_auto_cc": False,
+            "use_auto_cc": False,
+        }],
         "caption_langs": [],
+        "auto_caption_langs": [],
     }
 
 
@@ -1809,7 +2135,8 @@ def main() -> None:
     parser.add_argument("--probe", action="store_true", help="Inspect link metadata, real resolutions, audio tracks & official captions without downloading")
     parser.add_argument("--mode", choices=["video", "audio"], default="video", help="Download full media or fast audio/captions")
     parser.add_argument("--lang", default="en", help="Preferred audio/caption language code (e.g. en, zh, ar, fr, original)")
-    parser.add_argument("--quality", default="1080", help="Max video resolution height (best, 2160, 1440, 1080, 720, 480, 360)")
+    parser.add_argument("--quality", default="1080", help="Max video resolution height (best, 2160, 1440, 1080, 720, 480, 360, audio)")
+    parser.add_argument("--allow-auto-cc", action="store_true", help="Allow instant download of AI auto-generated captions instead of local/cloud ASR")
     args = parser.parse_args()
 
     url = extract_url(args.input)
@@ -1826,7 +2153,7 @@ def main() -> None:
                     "ok": True, "probe": True, "platform": "image", "media_type": "images",
                     "title": Path(parsed.path).stem or "Image", "author": parsed.netloc,
                     "duration": 0, "image_count": 1, "hashtag_count": 0,
-                    "resolutions": [], "audio_langs": [], "caption_langs": [],
+                    "resolutions": [], "audio_langs": [], "caption_langs": [], "auto_caption_langs": [],
                 }
             elif platform == "douyin":
                 res = probe_douyin(url)
@@ -1849,11 +2176,11 @@ def main() -> None:
                 res = fetch_xiaohongshu_playwright(url, args.out, args.mode)
             else:
                 try:
-                    res = fetch_ytdlp(url, platform, args.out, args.mode, args.lang, args.quality)
+                    res = fetch_ytdlp(url, platform, args.out, args.mode, args.lang, args.quality, allow_auto_cc=args.allow_auto_cc)
                 except Exception:
                     res = fetch_xiaohongshu_playwright(url, args.out, args.mode)
         else:
-            res = fetch_ytdlp(url, platform, args.out, args.mode, args.lang, args.quality)
+            res = fetch_ytdlp(url, platform, args.out, args.mode, args.lang, args.quality, allow_auto_cc=args.allow_auto_cc)
         emit("RESULT", res)
     except Exception as exc:
         emit("RESULT", {"ok": False, "platform": platform, "error": str(exc)})
