@@ -1187,7 +1187,7 @@ def fetch_ytdlp(
             fmt = "ba[format_note*=original][ext=m4a]/ba[format_note*=original]/bestaudio[ext=m4a]/bestaudio/best"
         cmd += ["-f", fmt, "-x", "--audio-format", "m4a"]
     else:
-        h_cap = f"[height<={quality}]" if quality.isdigit() else ""
+        h_cap = quality_cap_filter(quality)
         if use_lang_filter:
             fmt = (
                 f"bv*{h_cap}[vcodec^=avc1][ext=mp4]+ba[language^={lang_code}][ext=m4a]/"
@@ -1395,12 +1395,71 @@ def human_lang_name(code: str) -> str:
     return low.upper() if low else "Original"
 
 
-def resolution_label(h: int) -> str:
+TIER_LONG_EDGE: dict[int, int] = {
+    2160: 3840,
+    1440: 2560,
+    1080: 1920,
+    720: 1280,
+    576: 1024,
+    540: 960,
+    480: 854,
+    360: 640,
+    240: 426,
+}
+
+
+def quality_cap_filter(quality: str) -> str:
+    """Returns a yt-dlp dimension filter that handles 16:9, ultrawide 21:9 (e.g. 3840x1612 = 4K),
+    and vertical 9:16 (e.g. 1080x1920 = 1080p) accurately."""
+    if not quality.isdigit():
+        return ""
+    q = int(quality)
+    long_edge = TIER_LONG_EDGE.get(q)
+    if long_edge:
+        # Allow a tiny +16px tolerance for odd-cropped encodes while excluding the next tier up
+        lim = long_edge + 16
+        return f"[width<={lim}][height<={lim}]"
+    return f"[height<={q}]"
+
+
+def canonical_resolution_tier(w: int, h: int, format_note: str = "") -> int:
+    """Maps a video stream's dimensions or format_note to its standard resolution tier (2160, 1440, 1080, ...).
+    Handles ultrawide 21:9 cinema streams (3840x1612 -> 2160p 4K) and vertical 9:16 (1080x1920 -> 1080p)."""
+    # 1. Trust explicit platform tier labels like "2160p HDR", "1440p60", "1080p" when present
+    m = re.search(r"\b(2160|1440|1080|720|576|540|480|360|240)p", format_note or "", re.I)
+    if m:
+        return int(m.group(1))
+    # 2. Otherwise infer from the long edge (works for 16:9, 21:9 ultrawide, and 9:16 vertical!)
+    long_edge = max(w, h)
+    if long_edge >= 3700:
+        return 2160
+    if long_edge >= 2450:
+        return 1440
+    if long_edge >= 1840:
+        return 1080
+    if long_edge >= 1220:
+        return 720
+    if long_edge >= 1000:
+        return 576
+    if long_edge >= 900:
+        return 540
+    if long_edge >= 800:
+        return 480
+    if long_edge >= 600:
+        return 360
+    if long_edge >= 400:
+        return 240
+    short_edge = min(w, h) if (w and h) else long_edge
+    return normalize_height_bucket(short_edge)
+
+
+def resolution_label(h: int, is_hdr: bool = False) -> str:
+    hdr = " HDR" if is_hdr else ""
     if h >= 2160:
-        return f"4K ({h}p)"
+        return f"4K{hdr} ({h}p)"
     if h >= 1440:
-        return f"2K ({h}p)"
-    return f"{h}p"
+        return f"2K{hdr} ({h}p)"
+    return f"{h}p{hdr}"
 
 
 def normalize_height_bucket(h: int) -> int:
@@ -1439,8 +1498,8 @@ def probe_ytdlp(url: str, platform: str, preferred_lang: str = "en") -> dict[str
     author = info.get("uploader") or info.get("channel") or ""
     duration_sec = int(float(info.get("duration") or 0))
 
-    # Extract REAL available video resolutions (descending, deduplicated)
-    heights: set[int] = set()
+    # Extract REAL available video resolutions (descending, deduplicated, ultrawide & HDR aware)
+    tier_hdr: dict[int, bool] = {}
     audio_map: dict[str, dict[str, Any]] = {}
     formats = info.get("formats") or []
     for f in formats:
@@ -1451,10 +1510,12 @@ def probe_ytdlp(url: str, platform: str, preferred_lang: str = "en") -> dict[str
         if vcodec != "none":
             w = int(f.get("width") or 0)
             h = int(f.get("height") or 0)
-            # For portrait/vertical videos, use min(w, h) as quality tier; for landscape use h
-            tier = min(w, h) if (w and h) else (h or w)
+            fnote = f.get("format_note") or ""
+            dyn = (f.get("dynamic_range") or "").upper()
+            is_hdr = ("HDR" in fnote.upper()) or (dyn != "" and dyn != "SDR")
+            tier = canonical_resolution_tier(w, h, fnote)
             if tier >= 240:
-                heights.add(normalize_height_bucket(tier))
+                tier_hdr[tier] = tier_hdr.get(tier, False) or is_hdr
         if acodec != "none":
             lang_raw = (f.get("language") or "").strip().lower()
             fnote = (f.get("format_note") or "").lower()
@@ -1471,8 +1532,8 @@ def probe_ytdlp(url: str, platform: str, preferred_lang: str = "en") -> dict[str
                     audio_map[base]["is_original"] = True
 
     resolutions = [
-        {"id": str(h), "label": resolution_label(h)}
-        for h in sorted(heights, reverse=True)
+        {"id": str(h), "label": resolution_label(h, tier_hdr.get(h, False))}
+        for h in sorted(tier_hdr.keys(), reverse=True)
     ]
 
     # Official creator-uploaded subtitles ONLY (never automatic_captions)
@@ -1624,15 +1685,15 @@ def probe_douyin(url: str) -> dict[str, Any]:
         pa = (br.get("play_addr") or {}) if isinstance(br, dict) else {}
         w = int(pa.get("width") or 0)
         h = int(pa.get("height") or 0)
-        tier = min(w, h) if (w and h) else (h or w)
+        tier = canonical_resolution_tier(w, h)
         if tier >= 240:
-            heights.add(normalize_height_bucket(tier))
+            heights.add(tier)
     if not heights:
         w = int(video.get("width") or 0)
         h = int(video.get("height") or 0)
-        tier = min(w, h) if (w and h) else (h or w)
+        tier = canonical_resolution_tier(w, h)
         if tier >= 240:
-            heights.add(normalize_height_bucket(tier))
+            heights.add(tier)
 
     return {
         "ok": True,
