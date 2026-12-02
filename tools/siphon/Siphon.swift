@@ -246,6 +246,8 @@ func providerBrandIcon(forSlot slot: String, size: CGFloat = 14) -> NSImage? {
         "openrouter":  ("provider_openrouter", true),
         "dashscope":   ("provider_dashscope", false),
         "siliconflow": ("provider_siliconflow", false),
+        "mistral":     ("provider_mistral", false),
+        "nvidia":      ("provider_nvidia", false),
     ]
     if let entry = resourceMap[slot],
        let url = Bundle.main.url(forResource: entry.name, withExtension: "png"),
@@ -1734,11 +1736,16 @@ class APIConfigPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private let panel: NSWindow
     private var providerPills: [ProviderVaultPill] = []
     private let presetPopup: NSPopUpButton
+    private let formatLbl: NSTextField
     private let providerSeg: NSSegmentedControl
+    private let baseUrlLbl: NSTextField
     private let baseUrlField: NSTextField
+    private let modelLbl: NSTextField
     private let modelField: NSTextField
+    private let apiKeyLbl: NSTextField
     private let apiKeyField: NSSecureTextField
     private let keyBadgeLbl: NSTextField
+    private let langLbl: NSTextField
     private let langField: NSTextField
     private let statusLbl: NSTextField
 
@@ -1747,7 +1754,7 @@ class APIConfigPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private var verifiedModels: [String: String]
     private var testStates: [String: ProviderTestState] = [:]
     private var activeSlot: String
-    private var visiblePresets: [(name: String, slot: String, provider: String, baseUrl: String, model: String)] = []
+    private var visiblePresets: [(name: String, slot: String, iconSlot: String, provider: String, baseUrl: String, model: String)] = []
 
     // (providerFormat, baseUrl, model, allKeys, verifiedModels, customBaseUrls, lang)
     var onSave: ((String, String, String, [String: String], [String: String], [String: String], String) -> Void)?
@@ -1762,22 +1769,22 @@ class APIConfigPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         ("custom", "Custom"),
     ]
 
-    private let presets: [(name: String, slot: String, provider: String, baseUrl: String, model: String)] = [
-        ("Gemini 2.5 Pro · #1 Context", "gemini", "gemini", "https://generativelanguage.googleapis.com", "gemini-2.5-pro"),
-        ("Gemini 2.5 Flash · Fast · Free", "gemini", "gemini", "https://generativelanguage.googleapis.com", "gemini-2.5-flash"),
-        ("Whisper v3 Turbo · #4 Fastest · Free", "groq", "openai", "https://api.groq.com/openai/v1", "whisper-large-v3-turbo"),
-        ("Whisper v3 · Multilingual · Free", "groq", "openai", "https://api.groq.com/openai/v1", "whisper-large-v3"),
-        ("gpt-4o-transcribe · Best OpenAI", "openai", "openai", "https://api.openai.com/v1", "gpt-4o-transcribe"),
-        ("gpt-4o-mini-transcribe · Fast", "openai", "openai", "https://api.openai.com/v1", "gpt-4o-mini-transcribe"),
-        ("Qwen3.8 Omni Flash · #2 CN+EN", "openrouter", "chat_audio", "https://openrouter.ai/api/v1", "qwen/qwen3.8-omni-flash"),
-        ("Voxtral Small 24B · #3 Open-Source", "openrouter", "chat_audio", "https://openrouter.ai/api/v1", "mistralai/voxtral-small-24b-2507"),
-        ("Nemotron 3 Omni · Free · Open", "openrouter", "chat_audio", "https://openrouter.ai/api/v1", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"),
-        ("GPT Audio Mini · Compact", "openrouter", "chat_audio", "https://openrouter.ai/api/v1", "openai/gpt-audio-mini"),
-        ("GPT Audio · High Quality", "openrouter", "chat_audio", "https://openrouter.ai/api/v1", "openai/gpt-audio"),
-        ("Qwen3-ASR-Flash · #2 Best CN+EN", "dashscope", "chat_audio", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen3-asr-flash"),
-        ("SenseVoiceSmall · Fast CN+EN", "siliconflow", "openai", "https://api.siliconflow.cn/v1", "FunAudioLLM/SenseVoiceSmall"),
-        ("TeleSpeechASR · Chinese", "siliconflow", "openai", "https://api.siliconflow.cn/v1", "TeleAI/TeleSpeechASR"),
-        ("Custom OpenAI-Compatible", "custom", "openai", "", ""),
+    private let presets: [(name: String, slot: String, iconSlot: String, provider: String, baseUrl: String, model: String)] = [
+        ("Gemini 2.5 Pro · #1 Context", "gemini", "gemini", "gemini", "https://generativelanguage.googleapis.com", "gemini-2.5-pro"),
+        ("Gemini 2.5 Flash · Fast · Free", "gemini", "gemini", "gemini", "https://generativelanguage.googleapis.com", "gemini-2.5-flash"),
+        ("Whisper v3 Turbo · #4 Fastest · Free", "groq", "groq", "openai", "https://api.groq.com/openai/v1", "whisper-large-v3-turbo"),
+        ("Whisper v3 · Multilingual · Free", "groq", "groq", "openai", "https://api.groq.com/openai/v1", "whisper-large-v3"),
+        ("gpt-4o-transcribe · Best OpenAI", "openai", "openai", "openai", "https://api.openai.com/v1", "gpt-4o-transcribe"),
+        ("gpt-4o-mini-transcribe · Fast", "openai", "openai", "openai", "https://api.openai.com/v1", "gpt-4o-mini-transcribe"),
+        ("Qwen3.8 Omni Flash · #2 CN+EN", "openrouter", "dashscope", "chat_audio", "https://openrouter.ai/api/v1", "qwen/qwen3.8-omni-flash"),
+        ("Voxtral Small 24B · #3 Open-Source", "openrouter", "mistral", "chat_audio", "https://openrouter.ai/api/v1", "mistralai/voxtral-small-24b-2507"),
+        ("Nemotron 3 Omni · Free · Open", "openrouter", "nvidia", "chat_audio", "https://openrouter.ai/api/v1", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"),
+        ("GPT Audio Mini · Compact", "openrouter", "openai", "chat_audio", "https://openrouter.ai/api/v1", "openai/gpt-audio-mini"),
+        ("GPT Audio · High Quality", "openrouter", "openai", "chat_audio", "https://openrouter.ai/api/v1", "openai/gpt-audio"),
+        ("Qwen3-ASR-Flash · #2 Best CN+EN", "dashscope", "dashscope", "chat_audio", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen3-asr-flash"),
+        ("SenseVoiceSmall · Fast CN+EN", "siliconflow", "siliconflow", "openai", "https://api.siliconflow.cn/v1", "FunAudioLLM/SenseVoiceSmall"),
+        ("TeleSpeechASR · Chinese", "siliconflow", "siliconflow", "openai", "https://api.siliconflow.cn/v1", "TeleAI/TeleSpeechASR"),
+        ("Custom OpenAI-Compatible", "custom", "custom", "openai", "", ""),
     ]
 
     init(settings: AppSettings, savedKeys: [String: String]) {
@@ -1790,7 +1797,7 @@ class APIConfigPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         }
 
         let w: CGFloat = 500
-        let h: CGFloat = 450
+        let h: CGFloat = 418
         panel = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: w, height: h),
             styleMask: [.titled, .closable, .fullSizeContentView],
@@ -1812,50 +1819,62 @@ class APIConfigPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         titleLbl.font = NSFont.systemFont(ofSize: 15.5, weight: .bold)
         titleLbl.textColor = INK_PRIMARY
         titleLbl.frame = NSRect(x: 20, y: h - 50, width: w - 40, height: 20)
+        titleLbl.autoresizingMask = [.minYMargin]
         vib.addSubview(titleLbl)
 
         let subLbl = NSTextField(labelWithString: "Independent keys per provider (teal dot = verified · amber = saved · chmod 600).")
         subLbl.font = NSFont.systemFont(ofSize: 11, weight: .regular)
         subLbl.textColor = INK_SECONDARY
         subLbl.frame = NSRect(x: 20, y: h - 68, width: w - 40, height: 15)
+        subLbl.autoresizingMask = [.minYMargin]
         vib.addSubview(subLbl)
 
-        func addRowLabel(_ text: String, y: CGFloat) {
+        func makeRowLabel(_ text: String, y: CGFloat) -> NSTextField {
             let l = NSTextField(labelWithString: text)
             l.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
             l.textColor = INK_SECONDARY
             l.frame = NSRect(x: 20, y: y + 3, width: 88, height: 16)
             vib.addSubview(l)
+            return l
         }
 
         let fieldX: CGFloat = 112
         let fieldW: CGFloat = w - fieldX - 20
 
+        let presetLbl = makeRowLabel("Model Preset", y: h - 178)
+        presetLbl.autoresizingMask = [.minYMargin]
         presetPopup = NSPopUpButton(frame: NSRect(x: fieldX, y: h - 178, width: fieldW, height: 26), pullsDown: false)
+        presetPopup.autoresizingMask = [.minYMargin]
+
+        formatLbl = makeRowLabel("API Format", y: h - 212)
         providerSeg = NSSegmentedControl(labels: ["Audio API", "Gemini", "Chat Audio"], trackingMode: .selectOne, target: nil, action: nil)
         providerSeg.frame = NSRect(x: fieldX, y: h - 212, width: fieldW, height: 24)
         providerSeg.setWidth((fieldW - 6) / 3, forSegment: 0)
         providerSeg.setWidth((fieldW - 6) / 3, forSegment: 1)
         providerSeg.setWidth((fieldW - 6) / 3, forSegment: 2)
 
-        baseUrlField = NSTextField(frame: NSRect(x: fieldX, y: h - 246, width: fieldW, height: 22))
+        baseUrlLbl = makeRowLabel("Base URL", y: h - 212)
+        baseUrlField = NSTextField(frame: NSRect(x: fieldX, y: h - 212, width: fieldW, height: 22))
         baseUrlField.placeholderString = "https://api.groq.com/openai/v1"
         baseUrlField.stringValue = settings.api_base_url
 
-        modelField = NSTextField(frame: NSRect(x: fieldX, y: h - 278, width: fieldW, height: 22))
+        modelLbl = makeRowLabel("Model ID", y: h - 244)
+        modelField = NSTextField(frame: NSRect(x: fieldX, y: h - 244, width: fieldW, height: 22))
         modelField.placeholderString = "whisper-large-v3-turbo or gemini-2.5-flash"
         modelField.stringValue = settings.api_model
 
-        apiKeyField = NSSecureTextField(frame: NSRect(x: fieldX, y: h - 310, width: fieldW, height: 22))
+        apiKeyLbl = makeRowLabel("API Key", y: h - 276)
+        apiKeyField = NSSecureTextField(frame: NSRect(x: fieldX, y: h - 276, width: fieldW, height: 22))
         apiKeyField.placeholderString = "Paste API key for this provider (⌘V works)"
         apiKeyField.stringValue = savedKeys[activeSlot] ?? ""
 
         keyBadgeLbl = NSTextField(labelWithString: "")
         keyBadgeLbl.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
         keyBadgeLbl.lineBreakMode = .byTruncatingTail
-        keyBadgeLbl.frame = NSRect(x: fieldX, y: h - 330, width: fieldW, height: 14)
+        keyBadgeLbl.frame = NSRect(x: fieldX, y: h - 296, width: fieldW, height: 14)
 
-        langField = NSTextField(frame: NSRect(x: fieldX, y: h - 360, width: fieldW, height: 22))
+        langLbl = makeRowLabel("Language", y: h - 326)
+        langField = NSTextField(frame: NSRect(x: fieldX, y: h - 326, width: fieldW, height: 22))
         langField.placeholderString = "auto (recommended for EN + ZH + all languages)"
         langField.stringValue = settings.api_language.isEmpty ? "auto" : settings.api_language
 
@@ -1894,6 +1913,7 @@ class APIConfigPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
                 slot: item.slot,
                 title: item.label
             )
+            pill.autoresizingMask = [.minYMargin]
             pill.onClick = { [weak self] in
                 self?.switchToProviderSlot(item.slot)
             }
@@ -1906,18 +1926,12 @@ class APIConfigPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         presetPopup.action = #selector(handlePresetChange)
         providerSeg.selectedSegment = settings.api_provider == "gemini" ? 1 : (settings.api_provider == "chat_audio" ? 2 : 0)
 
-        addRowLabel("Preset", y: h - 178)
         vib.addSubview(presetPopup)
-        addRowLabel("Format", y: h - 212)
         vib.addSubview(providerSeg)
-        addRowLabel("Base URL", y: h - 246)
         vib.addSubview(baseUrlField)
-        addRowLabel("Model", y: h - 278)
         vib.addSubview(modelField)
-        addRowLabel("API Key", y: h - 310)
         vib.addSubview(apiKeyField)
         vib.addSubview(keyBadgeLbl)
-        addRowLabel("Language", y: h - 360)
         vib.addSubview(langField)
         vib.addSubview(statusLbl)
 
@@ -1943,7 +1957,44 @@ class APIConfigPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         saveBtn.frame = NSRect(x: w - 104, y: 14, width: 84, height: 26)
         vib.addSubview(saveBtn)
 
+        relayoutFormRows()
         refreshVaultIndicators()
+    }
+
+    /// Shows the technical API Format picker ONLY for Custom endpoints; auto-detects silently for all built-in providers.
+    private func relayoutFormRows() {
+        let isCustom = (activeSlot == "custom")
+        let targetH: CGFloat = isCustom ? 450 : 418
+        var frame = panel.frame
+        if abs(frame.size.height - targetH) > 1 {
+            let delta = targetH - frame.size.height
+            frame.origin.y -= delta
+            frame.size.height = targetH
+            panel.setFrame(frame, display: true, animate: false)
+        }
+        let h = targetH
+        formatLbl.isHidden = !isCustom
+        providerSeg.isHidden = !isCustom
+
+        // Anchor top section relative to top of panel
+        var y = h - 212
+        if isCustom {
+            formatLbl.frame.origin.y = y + 3
+            providerSeg.frame.origin.y = y
+            y -= 34
+        }
+        baseUrlLbl.frame.origin.y = y + 3
+        baseUrlField.frame.origin.y = y
+        y -= 32
+        modelLbl.frame.origin.y = y + 3
+        modelField.frame.origin.y = y
+        y -= 32
+        apiKeyLbl.frame.origin.y = y + 3
+        apiKeyField.frame.origin.y = y
+        keyBadgeLbl.frame.origin.y = y - 20
+        y -= 50
+        langLbl.frame.origin.y = y + 3
+        langField.frame.origin.y = y
     }
 
     func show(relativeTo parent: NSWindow?) {
@@ -1960,6 +2011,12 @@ class APIConfigPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     }
 
     private func selectedProviderString() -> String {
+        // Automatically recognize wire protocol for all built-in providers; allow manual override only on Custom
+        if activeSlot != "custom" {
+            if let match = presets.first(where: { $0.slot == activeSlot }) {
+                return match.provider
+            }
+        }
         switch providerSeg.selectedSegment {
         case 1: return "gemini"
         case 2: return "chat_audio"
@@ -1995,6 +2052,7 @@ class APIConfigPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private func switchToProviderSlot(_ newSlot: String) {
         commitCurrentDrafts()
         activeSlot = newSlot
+        relayoutFormRows()
         rebuildPresetMenu(selectingModel: nil)
         if let first = visiblePresets.first {
             providerSeg.selectedSegment = first.provider == "gemini" ? 1 : (first.provider == "chat_audio" ? 2 : 0)
@@ -2031,7 +2089,7 @@ class APIConfigPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         for p in visiblePresets {
             presetPopup.addItem(withTitle: p.name)
             if let item = presetPopup.lastItem {
-                item.image = providerBrandIcon(forSlot: p.slot, size: 15)
+                item.image = providerBrandIcon(forSlot: p.iconSlot, size: 15)
             }
         }
         if let tm = targetModel, let idx = visiblePresets.firstIndex(where: { $0.model == tm }) {
