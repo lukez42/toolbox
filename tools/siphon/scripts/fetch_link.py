@@ -486,6 +486,17 @@ def match_official_sub_lang(subtitles: dict[str, Any], preferred_lang: str, vide
                 return k
         return None
 
+    if pref and pref != "original":
+        if pref in low_map:
+            return low_map[pref]
+        base = pref.split("-")[0]
+        if base in low_map:
+            return low_map[base]
+        for k in keys:
+            if k.lower().startswith(base + "-") or k.lower().startswith(base + "_"):
+                return k
+        return None
+
     vlang = (video_lang or "").strip().lower()
     if vlang:
         if vlang in low_map:
@@ -557,7 +568,8 @@ def try_fetch_official_captions(
         "--no-warnings",
     ]
     if platform == "youtube" and lang_code in ("en", "zh"):
-        cmd += ["--extractor-args", f"youtube:lang={lang_code}"]
+        yt_lang = "zh-CN" if lang_code == "zh" else "en"
+        cmd += ["--extractor-args", f"youtube:lang={yt_lang}"]
     cmd.append(url)
 
     try:
@@ -822,7 +834,7 @@ def fetch_douyin(url: str, out_root: Path, mode: str, quality: str = "1080") -> 
     video_urls: list[str] = []
     bit_rates = video.get("bit_rate") or []
     if isinstance(bit_rates, list) and bit_rates:
-        max_h = {"480": 480, "720": 720, "1080": 1080}.get(quality, 99999)
+        max_h = int(quality) if quality.isdigit() else 99999
         def br_height(b: dict[str, Any]) -> int:
             pa = b.get("play_addr") or {}
             w = int(pa.get("width") or 0)
@@ -1130,9 +1142,9 @@ def fetch_ytdlp(
     stage_dir.mkdir(parents=True, exist_ok=True)
 
     lang_code = preferred_lang.strip().lower()
-    use_lang_filter = lang_code in ("en", "zh")
+    use_lang_filter = bool(lang_code and lang_code != "original")
     localized_title: str | None = None
-    if platform == "youtube" and use_lang_filter:
+    if platform == "youtube" and lang_code in ("en", "zh"):
         localized_title = fetch_youtube_localized_title(url, lang_code)
 
     if localized_title:
@@ -1162,8 +1174,9 @@ def fetch_ytdlp(
         "--print", "before_dl:META_DURATION:%(duration)s",
     ]
 
-    if platform == "youtube" and use_lang_filter:
-        cmd += ["--extractor-args", f"youtube:lang={lang_code}"]
+    if platform == "youtube" and lang_code in ("en", "zh"):
+        yt_lang = "zh-CN" if lang_code == "zh" else "en"
+        cmd += ["--extractor-args", f"youtube:lang={yt_lang}"]
     elif platform == "bilibili":
         cmd += ["--http-chunk-size", "10M"]
 
@@ -1171,10 +1184,10 @@ def fetch_ytdlp(
         if use_lang_filter:
             fmt = f"ba[language^={lang_code}][ext=m4a]/ba[language^={lang_code}]/bestaudio[ext=m4a]/bestaudio/best"
         else:
-            fmt = "bestaudio[ext=m4a]/bestaudio/best"
+            fmt = "ba[format_note*=original][ext=m4a]/ba[format_note*=original]/bestaudio[ext=m4a]/bestaudio/best"
         cmd += ["-f", fmt, "-x", "--audio-format", "m4a"]
     else:
-        h_cap = f"[height<={quality}]" if quality in ("480", "720", "1080") else ""
+        h_cap = f"[height<={quality}]" if quality.isdigit() else ""
         if use_lang_filter:
             fmt = (
                 f"bv*{h_cap}[vcodec^=avc1][ext=mp4]+ba[language^={lang_code}][ext=m4a]/"
@@ -1189,6 +1202,8 @@ def fetch_ytdlp(
             )
         else:
             fmt = (
+                f"bv*{h_cap}[vcodec^=avc1][ext=mp4]+ba[format_note*=original][ext=m4a]/"
+                f"bv*{h_cap}[vcodec^=avc1][ext=mp4]+ba[format_note*=original]/"
                 f"bv*{h_cap}[vcodec^=avc1][ext=mp4]+ba[ext=m4a]/"
                 f"bv*{h_cap}[ext=mp4]+ba[ext=m4a]/"
                 f"bv*{h_cap}+ba/"
@@ -1338,13 +1353,404 @@ def fetch_ytdlp(
         shutil.rmtree(stage_dir, ignore_errors=True)
 
 
+# MARK: - Dynamic Media Probe (Resolutions, Audio Tracks & Official Captions)
+
+LANG_NAMES: dict[str, str] = {
+    "en": "English",
+    "zh": "Chinese",
+    "zh-cn": "Chinese",
+    "zh-hans": "Chinese",
+    "zh-hant": "Chinese (Trad)",
+    "zh-tw": "Chinese (TW)",
+    "zh-hk": "Chinese (HK)",
+    "ar": "Arabic",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "es": "Spanish",
+    "fr": "French",
+    "de": "German",
+    "pt": "Portuguese",
+    "ru": "Russian",
+    "it": "Italian",
+    "hi": "Hindi",
+    "id": "Indonesian",
+    "th": "Thai",
+    "vi": "Vietnamese",
+    "tr": "Turkish",
+    "pl": "Polish",
+    "bn": "Bengali",
+    "ur": "Urdu",
+    "nl": "Dutch",
+    "uk": "Ukrainian",
+}
+
+
+def human_lang_name(code: str) -> str:
+    low = (code or "").strip().lower()
+    if low in LANG_NAMES:
+        return LANG_NAMES[low]
+    base = low.split("-")[0]
+    if base in LANG_NAMES:
+        return LANG_NAMES[base]
+    return low.upper() if low else "Original"
+
+
+def resolution_label(h: int) -> str:
+    if h >= 2160:
+        return f"4K ({h}p)"
+    if h >= 1440:
+        return f"2K ({h}p)"
+    return f"{h}p"
+
+
+def normalize_height_bucket(h: int) -> int:
+    # Snap near-standard heights (e.g. 1072 -> 1080, 718 -> 720, 478 -> 480) cleanly
+    for std in (2160, 1440, 1080, 720, 540, 480, 360):
+        if abs(h - std) <= 24:
+            return std
+    return h
+
+
+def probe_ytdlp(url: str, platform: str, preferred_lang: str = "en") -> dict[str, Any]:
+    ytdlp = find_bin("yt-dlp")
+    cmd = [
+        ytdlp,
+        "--proxy", "",
+        "--no-playlist",
+        "--skip-download",
+        "--dump-single-json",
+        "--no-warnings",
+    ]
+    if platform == "youtube" and preferred_lang in ("en", "zh"):
+        yt_lang = "zh-CN" if preferred_lang == "zh" else "en"
+        cmd += ["--extractor-args", f"youtube:lang={yt_lang}"]
+    cmd.append(url)
+
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    if r.returncode != 0 or not r.stdout.strip():
+        err = (r.stderr or "").strip().splitlines()
+        raise RuntimeError(err[-1] if err else f"Could not inspect {platform} link.")
+    info = json.loads(r.stdout.strip().splitlines()[-1])
+
+    localized_title = None
+    if platform == "youtube" and preferred_lang in ("en", "zh"):
+        localized_title = fetch_youtube_localized_title(url, preferred_lang)
+    title = localized_title or info.get("title") or platform.capitalize()
+    author = info.get("uploader") or info.get("channel") or ""
+    duration_sec = int(float(info.get("duration") or 0))
+
+    # Extract REAL available video resolutions (descending, deduplicated)
+    heights: set[int] = set()
+    audio_map: dict[str, dict[str, Any]] = {}
+    formats = info.get("formats") or []
+    for f in formats:
+        if not isinstance(f, dict):
+            continue
+        vcodec = f.get("vcodec") or "none"
+        acodec = f.get("acodec") or "none"
+        if vcodec != "none":
+            w = int(f.get("width") or 0)
+            h = int(f.get("height") or 0)
+            # For portrait/vertical videos, use min(w, h) as quality tier; for landscape use h
+            tier = min(w, h) if (w and h) else (h or w)
+            if tier >= 240:
+                heights.add(normalize_height_bucket(tier))
+        if acodec != "none":
+            lang_raw = (f.get("language") or "").strip().lower()
+            fnote = (f.get("format_note") or "").lower()
+            is_orig = ("original" in fnote) or ("default" in fnote)
+            if lang_raw:
+                base = lang_raw.split("-")[0]
+                if base not in audio_map:
+                    audio_map[base] = {
+                        "code": base,
+                        "label": human_lang_name(lang_raw),
+                        "is_original": is_orig,
+                    }
+                elif is_orig:
+                    audio_map[base]["is_original"] = True
+
+    resolutions = [
+        {"id": str(h), "label": resolution_label(h)}
+        for h in sorted(heights, reverse=True)
+    ]
+
+    # Official creator-uploaded subtitles ONLY (never automatic_captions)
+    subtitles = info.get("subtitles") or {}
+    sub_bases: set[str] = set()
+    caption_langs: list[str] = []
+    if isinstance(subtitles, dict):
+        for k in subtitles.keys():
+            if not k or k.lower().startswith("live_chat"):
+                continue
+            base = k.lower().split("-")[0]
+            if base not in sub_bases:
+                sub_bases.add(base)
+                caption_langs.append(base)
+
+    # Mark original language from video metadata if not already marked
+    vlang = (info.get("language") or "").strip().lower().split("-")[0]
+    if vlang and vlang in audio_map and not any(v["is_original"] for v in audio_map.values()):
+        audio_map[vlang]["is_original"] = True
+
+    # Build clean sorted audio_langs list (prioritize EN, ZH, Original, then rest)
+    audio_langs: list[dict[str, Any]] = []
+    if audio_map:
+        def sort_key(item: dict[str, Any]) -> tuple[int, str]:
+            c = item["code"]
+            if c == "en":
+                return (0, c)
+            if c == "zh":
+                return (1, c)
+            if item["is_original"]:
+                return (2, c)
+            return (3, item["label"])
+
+        for item in sorted(audio_map.values(), key=sort_key):
+            c = item["code"]
+            has_cc = c in sub_bases
+            lbl = f"{item['label']} (Orig)" if item["is_original"] else item["label"]
+            audio_langs.append({
+                "code": "original" if (item["is_original"] and len(audio_map) == 1) else c,
+                "label": lbl,
+                "is_original": item["is_original"],
+                "has_official_cc": has_cc,
+            })
+    else:
+        # Single-track platform (e.g. Bilibili or single-language video)
+        orig_label = f"{human_lang_name(vlang)} (Orig)" if vlang else "Original"
+        audio_langs.append({
+            "code": "original",
+            "label": orig_label,
+            "is_original": True,
+            "has_official_cc": bool(vlang and vlang in sub_bases),
+        })
+
+    # Include any extra official caption-only languages (e.g. Chinese official subs on an English video)
+    audio_codes = {a["code"] for a in audio_langs}
+    for cc_code in ("en", "zh"):
+        if cc_code in sub_bases and cc_code not in audio_codes:
+            audio_langs.append({
+                "code": cc_code,
+                "label": f"{human_lang_name(cc_code)} (CC Only)",
+                "is_original": False,
+                "has_official_cc": True,
+            })
+
+    _, hashtags = clean_caption_and_hashtags(info.get("description") or "", info.get("tags") or [])
+    return {
+        "ok": True,
+        "probe": True,
+        "platform": platform,
+        "media_type": "video",
+        "title": title,
+        "author": author,
+        "duration": duration_sec,
+        "image_count": 0,
+        "hashtag_count": len(hashtags),
+        "resolutions": resolutions,
+        "audio_langs": audio_langs,
+        "caption_langs": caption_langs,
+    }
+
+
+def probe_douyin(url: str) -> dict[str, Any]:
+    from playwright.sync_api import sync_playwright
+
+    detail_data: dict[str, Any] = {}
+    with sync_playwright() as p:
+        context = launch_persistent_stealth_context(p)
+        page = context.pages[0] if context.pages else context.new_page()
+
+        def on_response(resp) -> None:
+            if "aweme/v1/web/aweme/detail" in resp.url and resp.status == 200 and not detail_data:
+                try:
+                    j = resp.json()
+                    if isinstance(j, dict) and j.get("aweme_detail"):
+                        detail_data.update(j["aweme_detail"])
+                except Exception:
+                    pass
+
+        page.on("response", on_response)
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=25000)
+            for _ in range(16):
+                if detail_data:
+                    break
+                page.wait_for_timeout(350)
+            if not detail_data:
+                page.reload(wait_until="domcontentloaded", timeout=25000)
+                for _ in range(16):
+                    if detail_data:
+                        break
+                    page.wait_for_timeout(350)
+        finally:
+            context.close()
+
+    if not detail_data:
+        raise RuntimeError("Could not inspect Douyin link.")
+
+    raw_desc = (detail_data.get("desc") or "").strip()
+    extra_tags = [
+        te.get("hashtag_name", "")
+        for te in (detail_data.get("text_extra") or [])
+        if isinstance(te, dict) and te.get("hashtag_name")
+    ]
+    caption, hashtags = clean_caption_and_hashtags(raw_desc, extra_tags)
+    title = re.split(r"[\n#]", caption)[0].strip() or caption or "Douyin Post"
+    author = (detail_data.get("author") or {}).get("nickname") or ""
+    images_arr = detail_data.get("images") or []
+    if isinstance(images_arr, list) and len(images_arr) > 0:
+        return {
+            "ok": True,
+            "probe": True,
+            "platform": "douyin",
+            "media_type": "images",
+            "title": title,
+            "author": author,
+            "duration": 0,
+            "image_count": len(images_arr),
+            "hashtag_count": len(hashtags),
+            "resolutions": [],
+            "audio_langs": [],
+            "caption_langs": [],
+        }
+
+    video = detail_data.get("video") or {}
+    dur_ms = video.get("duration") or 0
+    duration_sec = int(dur_ms / 1000) if dur_ms > 1000 else int(dur_ms)
+    heights: set[int] = set()
+    for br in (video.get("bit_rate") or []):
+        pa = (br.get("play_addr") or {}) if isinstance(br, dict) else {}
+        w = int(pa.get("width") or 0)
+        h = int(pa.get("height") or 0)
+        tier = min(w, h) if (w and h) else (h or w)
+        if tier >= 240:
+            heights.add(normalize_height_bucket(tier))
+    if not heights:
+        w = int(video.get("width") or 0)
+        h = int(video.get("height") or 0)
+        tier = min(w, h) if (w and h) else (h or w)
+        if tier >= 240:
+            heights.add(normalize_height_bucket(tier))
+
+    return {
+        "ok": True,
+        "probe": True,
+        "platform": "douyin",
+        "media_type": "video",
+        "title": title,
+        "author": author,
+        "duration": duration_sec,
+        "image_count": 0,
+        "hashtag_count": len(hashtags),
+        "resolutions": [{"id": str(h), "label": resolution_label(h)} for h in sorted(heights, reverse=True)],
+        "audio_langs": [{"code": "original", "label": "Original", "is_original": True, "has_official_cc": False}],
+        "caption_langs": [],
+    }
+
+
+def probe_xiaohongshu(url: str) -> dict[str, Any]:
+    from playwright.sync_api import sync_playwright
+
+    note_info: dict[str, Any] = {}
+    with sync_playwright() as p:
+        context = launch_persistent_stealth_context(p)
+        page = context.pages[0] if context.pages else context.new_page()
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=25000)
+            page.wait_for_timeout(2800)
+            state = page.evaluate(
+                """() => {
+                    try {
+                        const s = window.__INITIAL_STATE__;
+                        const map = s && s.note && s.note.noteDetailMap ? s.note.noteDetailMap : null;
+                        if (!map) return null;
+                        const keys = Object.keys(map);
+                        if (!keys.length) return null;
+                        const note = (map[keys[0]] && map[keys[0]].note) || map[keys[0]];
+                        if (!note) return null;
+                        const v = note.video && note.video.media && note.video.media.stream;
+                        let heights = [];
+                        if (v) {
+                            for (const k of ['h264', 'h265', 'av1']) {
+                                if (Array.isArray(v[k])) {
+                                    for (const item of v[k]) {
+                                        const w = item.width || 0, h = item.height || 0;
+                                        const tier = (w && h) ? Math.min(w, h) : (h || w);
+                                        if (tier >= 240) heights.push(tier);
+                                    }
+                                }
+                            }
+                        }
+                        const imgCount = Array.isArray(note.imageList) ? note.imageList.length : 0;
+                        const tags = Array.isArray(note.tagList) ? note.tagList.map(t => (t && t.name) || '').filter(Boolean) : [];
+                        return {
+                            noteType: note.type || '',
+                            title: note.title || '',
+                            desc: note.desc || '',
+                            author: (note.user && note.user.nickname) || '',
+                            duration: (note.video && note.video.capa && note.video.capa.duration) || 0,
+                            hasVideo: heights.length > 0 || note.type === 'video',
+                            heights,
+                            imgCount,
+                            tags
+                        };
+                    } catch (e) { return null; }
+                }"""
+            )
+            if isinstance(state, dict):
+                note_info = state
+        finally:
+            context.close()
+
+    if not note_info:
+        raise RuntimeError("Could not inspect RedNote/XHS post (paste full share URL with ?xsec_token=…).")
+
+    caption, hashtags = clean_caption_and_hashtags(note_info.get("desc") or "", note_info.get("tags") or [])
+    title = (note_info.get("title") or "").strip() or (caption.splitlines()[0] if caption else "RedNote Post")
+    author = note_info.get("author") or ""
+    if note_info.get("hasVideo"):
+        tiers = sorted({normalize_height_bucket(int(h)) for h in (note_info.get("heights") or []) if int(h) >= 240}, reverse=True)
+        return {
+            "ok": True,
+            "probe": True,
+            "platform": "rednote",
+            "media_type": "video",
+            "title": title,
+            "author": author,
+            "duration": int(note_info.get("duration") or 0),
+            "image_count": 0,
+            "hashtag_count": len(hashtags),
+            "resolutions": [{"id": str(h), "label": resolution_label(h)} for h in tiers],
+            "audio_langs": [{"code": "original", "label": "Original", "is_original": True, "has_official_cc": False}],
+            "caption_langs": [],
+        }
+
+    return {
+        "ok": True,
+        "probe": True,
+        "platform": "rednote",
+        "media_type": "images",
+        "title": title,
+        "author": author,
+        "duration": 0,
+        "image_count": int(note_info.get("imgCount") or 1),
+        "hashtag_count": len(hashtags),
+        "resolutions": [],
+        "audio_langs": [],
+        "caption_langs": [],
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Universal multi-platform media, caption & subtitle bundler for Siphon")
     parser.add_argument("input", help="URL or raw share text containing a URL")
-    parser.add_argument("--out", type=Path, required=True, help="Unified Siphon output root folder (each post gets <out>/<Title>/)")
+    parser.add_argument("--out", type=Path, default=None, help="Unified Siphon output root folder (required unless --probe)")
+    parser.add_argument("--probe", action="store_true", help="Inspect link metadata, real resolutions, audio tracks & official captions without downloading")
     parser.add_argument("--mode", choices=["video", "audio"], default="video", help="Download full media or fast audio/captions")
-    parser.add_argument("--lang", choices=["en", "zh", "original"], default="en", help="Preferred audio/caption language")
-    parser.add_argument("--quality", choices=["best", "1080", "720", "480"], default="1080", help="Max video resolution (best=4K/max, 1080, 720, 480)")
+    parser.add_argument("--lang", default="en", help="Preferred audio/caption language code (e.g. en, zh, ar, fr, original)")
+    parser.add_argument("--quality", default="1080", help="Max video resolution height (best, 2160, 1440, 1080, 720, 480, 360)")
     args = parser.parse_args()
 
     url = extract_url(args.input)
@@ -1354,6 +1760,27 @@ def main() -> None:
 
     platform = detect_platform(url)
     try:
+        if args.probe:
+            if platform == "image":
+                parsed = urllib.parse.urlparse(url)
+                res = {
+                    "ok": True, "probe": True, "platform": "image", "media_type": "images",
+                    "title": Path(parsed.path).stem or "Image", "author": parsed.netloc,
+                    "duration": 0, "image_count": 1, "hashtag_count": 0,
+                    "resolutions": [], "audio_langs": [], "caption_langs": [],
+                }
+            elif platform == "douyin":
+                res = probe_douyin(url)
+            elif platform == "xiaohongshu":
+                res = probe_xiaohongshu(url)
+            else:
+                res = probe_ytdlp(url, platform, args.lang)
+            emit("RESULT", res)
+            return
+
+        if args.out is None:
+            raise RuntimeError("--out is required when downloading.")
+
         if platform == "image":
             res = fetch_direct_image(url, args.out)
         elif platform == "douyin":

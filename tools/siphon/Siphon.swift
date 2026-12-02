@@ -1822,7 +1822,7 @@ class APIConfigPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         titleLbl.autoresizingMask = [.minYMargin]
         vib.addSubview(titleLbl)
 
-        let subLbl = NSTextField(labelWithString: "Independent keys per provider (teal dot = verified · amber = saved · chmod 600).")
+        let subLbl = NSTextField(labelWithString: "Saved keys per provider (teal = ready & verified · amber = saved, untested · red = failed).")
         subLbl.font = NSFont.systemFont(ofSize: 11, weight: .regular)
         subLbl.textColor = INK_SECONDARY
         subLbl.frame = NSRect(x: 20, y: h - 68, width: w - 40, height: 15)
@@ -2336,9 +2336,36 @@ class APIConfigPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     }
 }
 
+// MARK: - Dynamic Probed Link Model
+
+struct ProbedResolution {
+    let id: String
+    let label: String
+}
+
+struct ProbedAudioLang {
+    let code: String
+    let label: String
+    let isOriginal: Bool
+    let hasOfficialCC: Bool
+}
+
+struct ProbedLinkInfo {
+    let sourceInput: String
+    let platform: String
+    let mediaType: String
+    let title: String
+    let author: String
+    let durationSec: Int
+    let imageCount: Int
+    let hashtagCount: Int
+    let resolutions: [ProbedResolution]
+    let audioLangs: [ProbedAudioLang]
+}
+
 // MARK: - AppDelegate
 
-class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldDelegate {
     var settings = AppSettings()
 
     // Status bar
@@ -2391,10 +2418,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var animPill: IconPillToggle!
     var folderRow: FolderRowView!
 
-    // Universal Link Paste UI (Phase 2: Douyin · XHS · Bilibili · YouTube)
+    // Universal Link Paste UI (Phase 2: Douyin · XHS · Bilibili · YouTube with dynamic probing)
     var linkTextField: NSTextField!
-    var linkQualityBtn: CompactPillButton!
-    var linkLangBtn: CompactPillButton!
+    var linkQualityPopup: NSPopUpButton!
+    var linkLangPopup: NSPopUpButton!
+    var saveLinkBtn: CompactPillButton!
+    var asrLinkBtn: CompactPillButton!
     var linkStatusLbl: NSTextField!
     var linkProgressFill: NSView!
     var linkProgressTrack: NSView!
@@ -2403,6 +2432,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var linkResultMetaLbl: NSTextField!
     var linkLastFilePath: String?
     var linkBusy = false
+    var probedLink: ProbedLinkInfo?
+    var probeDebounceTimer: Timer?
+    var probeProcess: Process?
+    var probeSeq: Int = 0
+    var activeResolutionChoices: [(id: String, label: String)] = []
+    var activeLangChoices: [(code: String, label: String, hasOfficialCC: Bool)] = []
 
     // Captured Feed UI
     var feedHeaderLbl: NSTextField!
@@ -3034,49 +3069,29 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         folderRow.onChangeFolder = { [weak self] in self?.handleChooseDownloadDir() }
         controlView.addSubview(folderRow)
 
-        // --- TAB 1: UNIVERSAL LINK PASTE VIEW (Douyin · XHS · Bilibili · YouTube) ---
+        // --- TAB 1: UNIVERSAL LINK PASTE VIEW (Dynamic Per-Platform Resolution · Audio · Captions) ---
         linkView = NSView(frame: contentFrame)
         linkView.isHidden = true
         vib.addSubview(linkView)
 
-        let linkHint = NSTextField(labelWithString: "Douyin·XHS·YT")
-        linkHint.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+        let linkHint = NSTextField(labelWithString: "Douyin · XHS · Bilibili · YouTube")
+        linkHint.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
         linkHint.textColor = INK_SECONDARY
-        linkHint.frame = NSRect(x: 18, y: contentH - 20, width: 92, height: 15)
+        linkHint.frame = NSRect(x: 18, y: contentH - 20, width: 200, height: 15)
         linkView.addSubview(linkHint)
 
-        linkQualityBtn = CompactPillButton(
-            frame: NSRect(x: 112, y: contentH - 23, width: 62, height: 22),
-            symbol: "sparkles.tv",
-            title: "1080p",
-            tooltip: "Max video resolution (Click to cycle: 1080p / Best 4K / 720p / 480p)",
-            accent: ACCENT_TEAL
-        )
-        linkQualityBtn.onClick = { [weak self] in self?.cyclePreferredResolution() }
-        linkView.addSubview(linkQualityBtn)
-
-        linkLangBtn = CompactPillButton(
-            frame: NSRect(x: 178, y: contentH - 23, width: 52, height: 22),
-            symbol: "globe",
-            title: "EN",
-            tooltip: "Preferred audio & caption language (Click to cycle: EN / ZH / Orig)",
-            accent: ACCENT_GOLD
-        )
-        linkLangBtn.onClick = { [weak self] in self?.cyclePreferredLang() }
-        linkView.addSubview(linkLangBtn)
-
         let pasteBtn = CompactPillButton(
-            frame: NSRect(x: 234, y: contentH - 23, width: 50, height: 22),
+            frame: NSRect(x: w - 114, y: contentH - 23, width: 48, height: 22),
             symbol: nil,
             title: "Paste",
-            tooltip: "Paste link or share text from clipboard",
+            tooltip: "Paste link or share text from clipboard (auto-inspects resolutions & captions)",
             accent: ACCENT_TEAL
         )
         pasteBtn.onClick = { [weak self] in self?.handlePasteIntoLink() }
         linkView.addSubview(pasteBtn)
 
         let linkClearBtn = CompactPillButton(
-            frame: NSRect(x: 288, y: contentH - 23, width: 46, height: 22),
+            frame: NSRect(x: w - 62, y: contentH - 23, width: 44, height: 22),
             symbol: nil,
             title: "Clear",
             tooltip: "Clear link field",
@@ -3085,7 +3100,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         linkClearBtn.onClick = { [weak self] in self?.handleClearLinkField() }
         linkView.addSubview(linkClearBtn)
 
-        let linkBoxCard = GlassCardView(frame: NSRect(x: 18, y: contentH - 92, width: w - 36, height: 62))
+        let linkBoxCard = GlassCardView(frame: NSRect(x: 18, y: contentH - 80, width: w - 36, height: 52))
         linkBoxCard.cornerRadius = 11
         linkBoxCard.customFill = adaptiveColor(
             light: NSColor(calibratedWhite: 1.0, alpha: 0.68),
@@ -3093,7 +3108,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         )
         linkView.addSubview(linkBoxCard)
 
-        linkTextField = NSTextField(frame: NSRect(x: 8, y: 6, width: linkBoxCard.frame.width - 16, height: linkBoxCard.frame.height - 12))
+        linkTextField = NSTextField(frame: NSRect(x: 8, y: 5, width: linkBoxCard.frame.width - 16, height: linkBoxCard.frame.height - 10))
         linkTextField.placeholderString = "Paste any video, photo post, or share link…"
         linkTextField.font = NSFont.systemFont(ofSize: 11.5, weight: .regular)
         linkTextField.textColor = INK_PRIMARY
@@ -3104,11 +3119,30 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         linkTextField.cell?.wraps = true
         linkTextField.cell?.isScrollable = false
         linkTextField.lineBreakMode = .byWordWrapping
+        linkTextField.delegate = self
         linkBoxCard.addSubview(linkTextField)
 
-        let actionY = contentH - 128
-        let halfW = (w - 36 - 10) / 2
-        let saveLinkBtn = CompactPillButton(
+        // Dynamic Options Bar (auto-populated with real Resolutions + Audio/Caption Tracks on paste)
+        let optY = contentH - 110
+        let halfW = (w - 36 - 8) / 2
+        linkQualityPopup = NSPopUpButton(frame: NSRect(x: 18, y: optY, width: halfW, height: 24), pullsDown: false)
+        linkQualityPopup.controlSize = .small
+        linkQualityPopup.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        linkQualityPopup.target = self
+        linkQualityPopup.action = #selector(handleLinkQualitySelection)
+        linkQualityPopup.toolTip = "Available video resolutions (auto-detected when link is pasted)"
+        linkView.addSubview(linkQualityPopup)
+
+        linkLangPopup = NSPopUpButton(frame: NSRect(x: 18 + halfW + 8, y: optY, width: halfW, height: 24), pullsDown: false)
+        linkLangPopup.controlSize = .small
+        linkLangPopup.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        linkLangPopup.target = self
+        linkLangPopup.action = #selector(handleLinkLangSelection)
+        linkLangPopup.toolTip = "Available audio tracks & official captions (auto-detected when link is pasted)"
+        linkView.addSubview(linkLangPopup)
+
+        let actionY = contentH - 144
+        saveLinkBtn = CompactPillButton(
             frame: NSRect(x: 18, y: actionY, width: halfW, height: 28),
             symbol: "arrow.down.circle",
             title: "Save Media",
@@ -3118,8 +3152,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         saveLinkBtn.onClick = { [weak self] in self?.handleLinkAction(andTranscribe: false) }
         linkView.addSubview(saveLinkBtn)
 
-        let asrLinkBtn = CompactPillButton(
-            frame: NSRect(x: 18 + halfW + 10, y: actionY, width: halfW, height: 28),
+        asrLinkBtn = CompactPillButton(
+            frame: NSRect(x: 18 + halfW + 8, y: actionY, width: halfW, height: 28),
             symbol: "waveform",
             title: "Transcribe",
             tooltip: "Bundle official captions or ASR transcript + post caption & hashtags",
@@ -3128,14 +3162,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         asrLinkBtn.onClick = { [weak self] in self?.handleLinkAction(andTranscribe: true) }
         linkView.addSubview(asrLinkBtn)
 
-        linkStatusLbl = NSTextField(labelWithString: "Video · Photos · Official Captions · Zero login")
-        linkStatusLbl.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        linkStatusLbl = NSTextField(labelWithString: "Paste a link — resolutions & captions auto-detect")
+        linkStatusLbl.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
         linkStatusLbl.textColor = INK_SECONDARY
         linkStatusLbl.lineBreakMode = .byTruncatingTail
-        linkStatusLbl.frame = NSRect(x: 18, y: actionY - 26, width: w - 36, height: 15)
+        linkStatusLbl.frame = NSRect(x: 18, y: actionY - 21, width: w - 36, height: 14)
         linkView.addSubview(linkStatusLbl)
 
-        linkProgressTrack = NSView(frame: NSRect(x: 18, y: actionY - 34, width: w - 36, height: 4))
+        linkProgressTrack = NSView(frame: NSRect(x: 18, y: actionY - 28, width: w - 36, height: 4))
         linkProgressTrack.wantsLayer = true
         linkProgressTrack.layer?.cornerRadius = 2
         linkProgressTrack.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.14).cgColor
@@ -3149,11 +3183,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         linkProgressTrack.addSubview(linkProgressFill)
 
         // Adaptive Liquid Glass result card for last completed link download
-        let resultCard = GlassCardView(frame: NSRect(x: 18, y: 4, width: w - 36, height: 54))
+        let resultCard = GlassCardView(frame: NSRect(x: 18, y: 2, width: w - 36, height: 50))
         resultCard.cornerRadius = 10
         resultCard.isHidden = true
         linkResultCard = resultCard
         linkView.addSubview(linkResultCard)
+
+        resetLinkDynamicOptions()
 
         linkResultTitleLbl = NSTextField(labelWithString: "")
         linkResultTitleLbl.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
@@ -3399,15 +3435,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         mAnimDot.state = isWave ? .off : .on
 
         let pref = settings.preferred_lang
-        let langBadge = pref == "zh" ? "ZH" : (pref == "original" ? "Orig" : "EN")
-        linkLangBtn.updateTitle(langBadge)
         mLangEN.state = pref == "en" ? .on : .off
         mLangZH.state = pref == "zh" ? .on : .off
         mLangOrig.state = pref == "original" ? .on : .off
 
         let res = settings.preferred_resolution
-        let resBadge = res == "best" ? "4K+" : "\(res)p"
-        linkQualityBtn.updateTitle(resBadge)
         mResBest.state = res == "best" ? .on : .off
         mRes1080.state = res == "1080" ? .on : .off
         mRes720.state = res == "720" ? .on : .off
@@ -3473,6 +3505,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func setPreferredLang(_ lang: String) {
         settings.preferred_lang = lang
         saveSettings()
+        if let info = probedLink {
+            applyProbedLinkInfo(info)
+        } else {
+            resetLinkDynamicOptions()
+        }
         refreshUI()
     }
 
@@ -3481,34 +3518,352 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func handleRes720() { setPreferredResolution("720") }
     @objc func handleRes480() { setPreferredResolution("480") }
 
-    func cyclePreferredResolution() {
-        let next: String
-        switch settings.preferred_resolution {
-        case "1080": next = "best"
-        case "best": next = "720"
-        case "720":  next = "480"
-        default:     next = "1080"
-        }
-        setPreferredResolution(next)
-    }
-
     func setPreferredResolution(_ res: String) {
         settings.preferred_resolution = res
         saveSettings()
+        if let info = probedLink {
+            applyProbedLinkInfo(info)
+        } else {
+            resetLinkDynamicOptions()
+        }
         refreshUI()
+    }
+
+    // MARK: Dynamic Per-Platform Resolution, Audio & Caption Probing
+
+    func controlTextDidChange(_ obj: Notification) {
+        if let tf = obj.object as? NSTextField, tf === linkTextField {
+            let txt = tf.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if txt.isEmpty {
+                cancelActiveProbe()
+                probedLink = nil
+                resetLinkDynamicOptions()
+                linkStatusLbl.stringValue = "Paste a link — resolutions & captions auto-detect"
+                linkStatusLbl.textColor = INK_SECONDARY
+            } else if txt.contains("http") || txt.contains("www.") {
+                scheduleLinkProbe(for: txt, delay: 0.45)
+            }
+        }
+    }
+
+    func resetLinkDynamicOptions() {
+        guard linkQualityPopup != nil && linkLangPopup != nil else { return }
+        activeResolutionChoices = [
+            ("best", "Best (4K / Max)"),
+            ("1080", "1080p HD"),
+            ("720", "720p HD"),
+            ("480", "480p Compact"),
+        ]
+        linkQualityPopup.removeAllItems()
+        for c in activeResolutionChoices { linkQualityPopup.addItem(withTitle: c.label) }
+        linkQualityPopup.isEnabled = true
+        if let idx = activeResolutionChoices.firstIndex(where: { $0.id == settings.preferred_resolution }) {
+            linkQualityPopup.selectItem(at: idx)
+        } else {
+            linkQualityPopup.selectItem(at: 1)
+        }
+
+        activeLangChoices = [
+            ("en", "Audio/CC: English", false),
+            ("zh", "Audio/CC: Chinese", false),
+            ("original", "Audio: Original", false),
+        ]
+        linkLangPopup.removeAllItems()
+        for c in activeLangChoices { linkLangPopup.addItem(withTitle: c.label) }
+        linkLangPopup.isEnabled = true
+        if let idx = activeLangChoices.firstIndex(where: { $0.code == settings.preferred_lang }) {
+            linkLangPopup.selectItem(at: idx)
+        } else {
+            linkLangPopup.selectItem(at: 0)
+        }
+
+        saveLinkBtn?.updateTitle("Save Media")
+        asrLinkBtn?.updateTitle("Transcribe")
+    }
+
+    func applyProbedLinkInfo(_ info: ProbedLinkInfo) {
+        probedLink = info
+        if info.mediaType == "images" {
+            let pWord = info.imageCount == 1 ? "1 Photo" : "\(info.imageCount) Photos"
+            activeResolutionChoices = [("best", pWord)]
+            linkQualityPopup.removeAllItems()
+            linkQualityPopup.addItem(withTitle: "Photos · \(pWord)")
+            linkQualityPopup.isEnabled = false
+
+            let tagHint = info.hashtagCount > 0 ? "Caption + \(info.hashtagCount) Tags" : "Post Caption"
+            activeLangChoices = [("original", tagHint, false)]
+            linkLangPopup.removeAllItems()
+            linkLangPopup.addItem(withTitle: tagHint)
+            linkLangPopup.isEnabled = false
+
+            saveLinkBtn?.updateTitle("Save Photos")
+            asrLinkBtn?.updateTitle("Copy Text")
+            return
+        }
+
+        // Video post: populate ONLY the real available resolutions on this video
+        if !info.resolutions.isEmpty {
+            activeResolutionChoices = info.resolutions.map { ($0.id, $0.label) }
+            linkQualityPopup.removeAllItems()
+            for r in activeResolutionChoices { linkQualityPopup.addItem(withTitle: r.label) }
+            linkQualityPopup.isEnabled = activeResolutionChoices.count > 1
+
+            // Auto-select closest match to user's saved resolution preference
+            if settings.preferred_resolution == "best" {
+                linkQualityPopup.selectItem(at: 0)
+            } else if let targetH = Int(settings.preferred_resolution) {
+                if let exact = activeResolutionChoices.firstIndex(where: { Int($0.id) == targetH }) {
+                    linkQualityPopup.selectItem(at: exact)
+                } else if let under = activeResolutionChoices.firstIndex(where: { (Int($0.id) ?? 9999) <= targetH }) {
+                    linkQualityPopup.selectItem(at: under)
+                } else {
+                    linkQualityPopup.selectItem(at: 0)
+                }
+            } else {
+                linkQualityPopup.selectItem(at: 0)
+            }
+        } else {
+            activeResolutionChoices = [("best", "Best Available")]
+            linkQualityPopup.removeAllItems()
+            linkQualityPopup.addItem(withTitle: "Best Available")
+            linkQualityPopup.isEnabled = false
+        }
+
+        // Populate ONLY the real audio & official caption tracks on this video
+        if !info.audioLangs.isEmpty {
+            activeLangChoices = info.audioLangs.map { a in
+                let badge = a.hasOfficialCC ? "\(a.label) · ⚡ CC" : a.label
+                return (a.code, badge, a.hasOfficialCC)
+            }
+            linkLangPopup.removeAllItems()
+            for c in activeLangChoices { linkLangPopup.addItem(withTitle: c.label) }
+            linkLangPopup.isEnabled = activeLangChoices.count > 1
+
+            // Auto-select preferred language if available on this video
+            let pref = settings.preferred_lang
+            if pref == "original" {
+                if let origIdx = info.audioLangs.firstIndex(where: { $0.isOriginal }) {
+                    linkLangPopup.selectItem(at: origIdx)
+                } else {
+                    linkLangPopup.selectItem(at: 0)
+                }
+            } else if let prefIdx = activeLangChoices.firstIndex(where: { $0.code == pref }) {
+                linkLangPopup.selectItem(at: prefIdx)
+            } else {
+                linkLangPopup.selectItem(at: 0)
+            }
+        } else {
+            activeLangChoices = [("original", "Original Audio", false)]
+            linkLangPopup.removeAllItems()
+            linkLangPopup.addItem(withTitle: "Original Audio")
+            linkLangPopup.isEnabled = false
+        }
+
+        updateDynamicActionButtons()
+    }
+
+    func updateDynamicActionButtons() {
+        guard let info = probedLink else {
+            saveLinkBtn?.updateTitle("Save Media")
+            asrLinkBtn?.updateTitle("Transcribe")
+            return
+        }
+        if info.mediaType == "images" {
+            saveLinkBtn?.updateTitle("Save Photos")
+            asrLinkBtn?.updateTitle("Copy Text")
+            return
+        }
+        saveLinkBtn?.updateTitle("Save Video")
+        let langIdx = linkLangPopup.indexOfSelectedItem
+        if langIdx >= 0 && langIdx < activeLangChoices.count && activeLangChoices[langIdx].hasOfficialCC {
+            asrLinkBtn?.updateTitle("Official CC ⚡")
+        } else {
+            asrLinkBtn?.updateTitle("Transcribe")
+        }
+    }
+
+    @objc func handleLinkQualitySelection() {
+        let idx = linkQualityPopup.indexOfSelectedItem
+        guard idx >= 0 && idx < activeResolutionChoices.count else { return }
+        let chosenId = activeResolutionChoices[idx].id
+        if probedLink == nil && ["best", "1080", "720", "480"].contains(chosenId) {
+            settings.preferred_resolution = chosenId
+            saveSettings()
+            refreshUI()
+        }
+    }
+
+    @objc func handleLinkLangSelection() {
+        let idx = linkLangPopup.indexOfSelectedItem
+        guard idx >= 0 && idx < activeLangChoices.count else { return }
+        let chosenCode = activeLangChoices[idx].code
+        if probedLink == nil && ["en", "zh", "original"].contains(chosenCode) {
+            settings.preferred_lang = chosenCode
+            saveSettings()
+            refreshUI()
+        }
+        updateDynamicActionButtons()
+    }
+
+    func currentSelectedQuality() -> String {
+        let idx = linkQualityPopup?.indexOfSelectedItem ?? -1
+        if idx >= 0 && idx < activeResolutionChoices.count {
+            return activeResolutionChoices[idx].id
+        }
+        return settings.preferred_resolution
+    }
+
+    func currentSelectedLang() -> String {
+        let idx = linkLangPopup?.indexOfSelectedItem ?? -1
+        if idx >= 0 && idx < activeLangChoices.count {
+            return activeLangChoices[idx].code
+        }
+        return settings.preferred_lang
+    }
+
+    func cancelActiveProbe() {
+        probeDebounceTimer?.invalidate()
+        probeDebounceTimer = nil
+        probeSeq += 1
+        if let p = probeProcess, p.isRunning {
+            p.terminate()
+        }
+        probeProcess = nil
+    }
+
+    func scheduleLinkProbe(for rawText: String, delay: TimeInterval) {
+        cancelActiveProbe()
+        guard !linkBusy else { return }
+        let seq = probeSeq
+        probeDebounceTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            self?.runLinkProbe(rawText: rawText, seq: seq)
+        }
+    }
+
+    func runLinkProbe(rawText: String, seq: Int) {
+        guard let scriptURL = Bundle.main.url(forResource: "fetch_link", withExtension: "py") else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.probeSeq == seq, !self.linkBusy else { return }
+            self.linkStatusLbl.stringValue = "Inspecting resolutions, audio & captions…"
+            self.linkStatusLbl.textColor = ACCENT_TEAL
+        }
+
+        let prefLang = settings.preferred_lang
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let pythonBin = FileManager.default.isExecutableFile(atPath: VENV_PYTHON) ? VENV_PYTHON : "/usr/bin/python3"
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: pythonBin)
+            proc.arguments = [scriptURL.path, rawText, "--probe", "--lang", prefLang]
+            var env = ProcessInfo.processInfo.environment
+            env["PATH"] = ENV_PATH
+            env["PYTHONUNBUFFERED"] = "1"
+            env["SIPHON_HOME"] = ROOT_PATH
+            proc.environment = env
+
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            proc.standardOutput = outPipe
+            proc.standardError = errPipe
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                if self.probeSeq == seq {
+                    self.probeProcess = proc
+                } else {
+                    proc.terminate()
+                }
+            }
+
+            guard (try? proc.run()) != nil else { return }
+            proc.waitUntilExit()
+            let outStr = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            var parsed: [String: Any]? = nil
+            for line in outStr.components(separatedBy: "\n") {
+                let s = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                if s.hasPrefix("RESULT:") {
+                    let payload = String(s.dropFirst("RESULT:".count))
+                    if let d = payload.data(using: .utf8),
+                       let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] {
+                        parsed = obj
+                    }
+                }
+            }
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, self.probeSeq == seq, !self.linkBusy else { return }
+                self.probeProcess = nil
+                guard let obj = parsed, (obj["ok"] as? Bool) == true else {
+                    self.probedLink = nil
+                    self.resetLinkDynamicOptions()
+                    self.linkStatusLbl.stringValue = "Ready — click Save Media or Transcribe"
+                    self.linkStatusLbl.textColor = INK_SECONDARY
+                    return
+                }
+
+                let platform = ((obj["platform"] as? String) ?? "web").capitalized
+                let mediaType = (obj["media_type"] as? String) ?? "video"
+                let title = (obj["title"] as? String) ?? ""
+                let author = (obj["author"] as? String) ?? ""
+                let dur = (obj["duration"] as? NSNumber)?.intValue ?? 0
+                let imgCount = (obj["image_count"] as? NSNumber)?.intValue ?? 0
+                let tagCount = (obj["hashtag_count"] as? NSNumber)?.intValue ?? 0
+
+                let resList: [ProbedResolution] = ((obj["resolutions"] as? [[String: Any]]) ?? []).compactMap { d in
+                    guard let id = d["id"] as? String, let lbl = d["label"] as? String else { return nil }
+                    return ProbedResolution(id: id, label: lbl)
+                }
+                let langList: [ProbedAudioLang] = ((obj["audio_langs"] as? [[String: Any]]) ?? []).compactMap { d in
+                    guard let code = d["code"] as? String, let lbl = d["label"] as? String else { return nil }
+                    return ProbedAudioLang(
+                        code: code,
+                        label: lbl,
+                        isOriginal: (d["is_original"] as? Bool) == true,
+                        hasOfficialCC: (d["has_official_cc"] as? Bool) == true
+                    )
+                }
+
+                let info = ProbedLinkInfo(
+                    sourceInput: rawText,
+                    platform: platform,
+                    mediaType: mediaType,
+                    title: title,
+                    author: author,
+                    durationSec: dur,
+                    imageCount: imgCount,
+                    hashtagCount: tagCount,
+                    resolutions: resList,
+                    audioLangs: langList
+                )
+                self.applyProbedLinkInfo(info)
+
+                var bits = [platform]
+                if !title.isEmpty { bits.append(String(title.prefix(34))) }
+                if mediaType == "images" {
+                    bits.append("\(imgCount) photos")
+                } else if dur > 0 {
+                    bits.append(formatDuration(dur))
+                }
+                self.linkStatusLbl.stringValue = bits.joined(separator: " · ")
+                self.linkStatusLbl.toolTip = title
+                self.linkStatusLbl.textColor = ACCENT_TEAL
+            }
+        }
     }
 
     @objc func handlePasteIntoLink() {
         if let str = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines), !str.isEmpty {
             linkTextField.stringValue = str
-            linkStatusLbl.stringValue = "Link pasted — choose Save Media or Transcribe"
-            linkStatusLbl.textColor = ACCENT_TEAL
+            scheduleLinkProbe(for: str, delay: 0.05)
         }
     }
 
     @objc func handleClearLinkField() {
+        cancelActiveProbe()
+        probedLink = nil
         linkTextField.stringValue = ""
-        linkStatusLbl.stringValue = "Video · Photos · Official Captions · Zero login"
+        resetLinkDynamicOptions()
+        linkStatusLbl.stringValue = "Paste a link — resolutions & captions auto-detect"
         linkStatusLbl.textColor = INK_SECONDARY
         linkProgressTrack.isHidden = true
     }
@@ -3559,6 +3914,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func runLinkFetch(rawText: String, andTranscribe: Bool) {
+        cancelActiveProbe()
+        let chosenLang = currentSelectedLang()
+        let chosenQuality = currentSelectedQuality()
         stateLock.lock()
         if linkBusy { stateLock.unlock(); return }
         linkBusy = true
@@ -3601,15 +3959,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let pythonBin = FileManager.default.isExecutableFile(atPath: VENV_PYTHON) ? VENV_PYTHON : "/usr/bin/python3"
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: pythonBin)
-            let prefLang = self.settings.preferred_lang
-            let prefRes = self.settings.preferred_resolution
             proc.arguments = [
                 scriptURL.path,
                 rawText,
                 "--out", outRoot.path,
                 "--mode", andTranscribe ? "audio" : "video",
-                "--lang", prefLang,
-                "--quality", prefRes
+                "--lang", chosenLang,
+                "--quality", chosenQuality
             ]
             var env = ProcessInfo.processInfo.environment
             env["PATH"] = ENV_PATH
