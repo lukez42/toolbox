@@ -1188,26 +1188,24 @@ def fetch_ytdlp(
         cmd += ["-f", fmt, "-x", "--audio-format", "m4a"]
     else:
         h_cap = quality_cap_filter(quality)
+        # Prioritize exact resolution first, then HDR10/HLG over SDR, then native MP4+M4A container
+        # (Never force avc1/H.264 above resolution — YouTube 2K/4K/HDR streams are AV1/VP9 only!)
+        cmd += ["-S", "res,hdr:12,ext:mp4:m4a"]
         if use_lang_filter:
             fmt = (
-                f"bv*{h_cap}[vcodec^=avc1][ext=mp4]+ba[language^={lang_code}][ext=m4a]/"
-                f"bv*{h_cap}[vcodec^=avc1][ext=mp4]+ba[language^={lang_code}]/"
-                f"bv*{h_cap}[ext=mp4]+ba[language^={lang_code}][ext=m4a]/"
-                f"bv*{h_cap}[ext=mp4]+ba[language^={lang_code}]/"
+                f"bv*{h_cap}+ba[language^={lang_code}][ext=m4a]/"
                 f"bv*{h_cap}+ba[language^={lang_code}]/"
-                f"bv*{h_cap}[vcodec^=avc1][ext=mp4]+ba[ext=m4a]/"
-                f"bv*{h_cap}[ext=mp4]+ba[ext=m4a]/"
+                f"bv*{h_cap}+ba[ext=m4a]/"
                 f"bv*{h_cap}+ba/"
-                f"b{h_cap}[ext=mp4]/b"
+                f"b{h_cap}[ext=mp4]/b{h_cap}/b"
             )
         else:
             fmt = (
-                f"bv*{h_cap}[vcodec^=avc1][ext=mp4]+ba[format_note*=original][ext=m4a]/"
-                f"bv*{h_cap}[vcodec^=avc1][ext=mp4]+ba[format_note*=original]/"
-                f"bv*{h_cap}[vcodec^=avc1][ext=mp4]+ba[ext=m4a]/"
-                f"bv*{h_cap}[ext=mp4]+ba[ext=m4a]/"
+                f"bv*{h_cap}+ba[format_note*=original][ext=m4a]/"
+                f"bv*{h_cap}+ba[format_note*=original]/"
+                f"bv*{h_cap}+ba[ext=m4a]/"
                 f"bv*{h_cap}+ba/"
-                f"b{h_cap}[ext=mp4]/b"
+                f"b{h_cap}[ext=mp4]/b{h_cap}/b"
             )
         cmd += ["-f", fmt, "--merge-output-format", "mp4"]
     cmd.append(url)
