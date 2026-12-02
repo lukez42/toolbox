@@ -708,7 +708,7 @@ def fetch_direct_image(url: str, out_root: Path) -> dict[str, Any]:
     }
 
 
-def fetch_douyin(url: str, out_root: Path, mode: str) -> dict[str, Any]:
+def fetch_douyin(url: str, out_root: Path, mode: str, quality: str = "1080") -> dict[str, Any]:
     emit("STATUS", "Resolving Douyin anonymously…")
     from playwright.sync_api import sync_playwright
 
@@ -822,7 +822,15 @@ def fetch_douyin(url: str, out_root: Path, mode: str) -> dict[str, Any]:
     video_urls: list[str] = []
     bit_rates = video.get("bit_rate") or []
     if isinstance(bit_rates, list) and bit_rates:
-        sorted_br = sorted(bit_rates, key=lambda b: b.get("bit_rate", 0), reverse=True)
+        max_h = {"480": 480, "720": 720, "1080": 1080}.get(quality, 99999)
+        def br_height(b: dict[str, Any]) -> int:
+            pa = b.get("play_addr") or {}
+            w = int(pa.get("width") or 0)
+            h = int(pa.get("height") or 0)
+            return min(w, h) if (w and h) else (h or w)
+        matching = [b for b in bit_rates if br_height(b) == 0 or br_height(b) <= max_h]
+        pool = matching if matching else bit_rates
+        sorted_br = sorted(pool, key=lambda b: (br_height(b), b.get("bit_rate", 0)), reverse=True)
         for br in sorted_br:
             for u in ((br.get("play_addr") or {}).get("url_list") or []):
                 video_urls.append(u.replace("playwm", "play"))
@@ -1103,6 +1111,7 @@ def fetch_ytdlp(
     out_root: Path,
     mode: str,
     preferred_lang: str = "en",
+    quality: str = "1080",
 ) -> dict[str, Any]:
     # Fast-path: YouTube official creator-uploaded captions skip audio download & ASR completely
     if mode == "audio" and platform == "youtube":
@@ -1165,23 +1174,25 @@ def fetch_ytdlp(
             fmt = "bestaudio[ext=m4a]/bestaudio/best"
         cmd += ["-f", fmt, "-x", "--audio-format", "m4a"]
     else:
+        h_cap = f"[height<={quality}]" if quality in ("480", "720", "1080") else ""
         if use_lang_filter:
             fmt = (
-                f"bv*[height<=1080][vcodec^=avc1][ext=mp4]+ba[language^={lang_code}][ext=m4a]/"
-                f"bv*[height<=1080][vcodec^=avc1][ext=mp4]+ba[language^={lang_code}]/"
-                f"bv*[height<=1080][ext=mp4]+ba[language^={lang_code}][ext=m4a]/"
-                f"bv*[height<=1080][ext=mp4]+ba[language^={lang_code}]/"
-                "bv*[height<=1080][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/"
-                "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/"
-                "bv*[height<=1080]+ba/"
-                "b[height<=1080][ext=mp4]/b"
+                f"bv*{h_cap}[vcodec^=avc1][ext=mp4]+ba[language^={lang_code}][ext=m4a]/"
+                f"bv*{h_cap}[vcodec^=avc1][ext=mp4]+ba[language^={lang_code}]/"
+                f"bv*{h_cap}[ext=mp4]+ba[language^={lang_code}][ext=m4a]/"
+                f"bv*{h_cap}[ext=mp4]+ba[language^={lang_code}]/"
+                f"bv*{h_cap}+ba[language^={lang_code}]/"
+                f"bv*{h_cap}[vcodec^=avc1][ext=mp4]+ba[ext=m4a]/"
+                f"bv*{h_cap}[ext=mp4]+ba[ext=m4a]/"
+                f"bv*{h_cap}+ba/"
+                f"b{h_cap}[ext=mp4]/b"
             )
         else:
             fmt = (
-                "bv*[height<=1080][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/"
-                "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/"
-                "bv*[height<=1080]+ba/"
-                "b[height<=1080][ext=mp4]/b"
+                f"bv*{h_cap}[vcodec^=avc1][ext=mp4]+ba[ext=m4a]/"
+                f"bv*{h_cap}[ext=mp4]+ba[ext=m4a]/"
+                f"bv*{h_cap}+ba/"
+                f"b{h_cap}[ext=mp4]/b"
             )
         cmd += ["-f", fmt, "--merge-output-format", "mp4"]
     cmd.append(url)
@@ -1333,6 +1344,7 @@ def main() -> None:
     parser.add_argument("--out", type=Path, required=True, help="Unified Siphon output root folder (each post gets <out>/<Title>/)")
     parser.add_argument("--mode", choices=["video", "audio"], default="video", help="Download full media or fast audio/captions")
     parser.add_argument("--lang", choices=["en", "zh", "original"], default="en", help="Preferred audio/caption language")
+    parser.add_argument("--quality", choices=["best", "1080", "720", "480"], default="1080", help="Max video resolution (best=4K/max, 1080, 720, 480)")
     args = parser.parse_args()
 
     url = extract_url(args.input)
@@ -1345,17 +1357,17 @@ def main() -> None:
         if platform == "image":
             res = fetch_direct_image(url, args.out)
         elif platform == "douyin":
-            res = fetch_douyin(url, args.out, args.mode)
+            res = fetch_douyin(url, args.out, args.mode, args.quality)
         elif platform == "xiaohongshu":
             if "rednote.com" in url.lower():
                 res = fetch_xiaohongshu_playwright(url, args.out, args.mode)
             else:
                 try:
-                    res = fetch_ytdlp(url, platform, args.out, args.mode, args.lang)
+                    res = fetch_ytdlp(url, platform, args.out, args.mode, args.lang, args.quality)
                 except Exception:
                     res = fetch_xiaohongshu_playwright(url, args.out, args.mode)
         else:
-            res = fetch_ytdlp(url, platform, args.out, args.mode, args.lang)
+            res = fetch_ytdlp(url, platform, args.out, args.mode, args.lang, args.quality)
         emit("RESULT", res)
     except Exception as exc:
         emit("RESULT", {"ok": False, "platform": platform, "error": str(exc)})

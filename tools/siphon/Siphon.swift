@@ -185,7 +185,9 @@ struct AppSettings: Codable {
     var api_model: String = "gpt-4o-mini-transcribe"
     var api_language: String = "auto"
     var preferred_lang: String = "en" // "en" (Prefer English), "zh" (Prefer Chinese), "original"
+    var preferred_resolution: String = "1080" // "best", "1080", "720", "480"
     var verified_providers: [String: String] = [:] // Non-secret map: vaultSlot -> last verified model
+    var provider_base_urls: [String: String] = [:] // Optional per-provider custom Base URLs (e.g. DashScope workspace host)
 
     init() {}
     init(from decoder: Decoder) throws {
@@ -204,7 +206,10 @@ struct AppSettings: Codable {
         api_language = (try? c.decode(String.self, forKey: .api_language)) ?? "auto"
         let decodedPref = (try? c.decode(String.self, forKey: .preferred_lang)) ?? ""
         preferred_lang = ["en", "zh", "original"].contains(decodedPref) ? decodedPref : "en"
+        let decodedRes = (try? c.decode(String.self, forKey: .preferred_resolution)) ?? ""
+        preferred_resolution = ["best", "1080", "720", "480"].contains(decodedRes) ? decodedRes : "1080"
         verified_providers = (try? c.decode([String: String].self, forKey: .verified_providers)) ?? [:]
+        provider_base_urls = (try? c.decode([String: String].self, forKey: .provider_base_urls)) ?? [:]
     }
 }
 
@@ -215,7 +220,7 @@ func providerVaultSlot(provider: String, baseUrl: String) -> String {
     if provider == "gemini" || low.contains("generativelanguage.googleapis.com") { return "gemini" }
     if low.contains("api.groq.com") { return "groq" }
     if low.contains("api.openai.com") { return "openai" }
-    if low.contains("dashscope.aliyuncs.com") { return "dashscope" }
+    if low.contains("dashscope.aliyuncs.com") || low.contains("maas.aliyuncs.com") || low.contains("aliyuncs.com") { return "dashscope" }
     if low.contains("siliconflow.cn") || low.contains("siliconflow.com") { return "siliconflow" }
     return "custom"
 }
@@ -1738,44 +1743,51 @@ class APIConfigPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private let statusLbl: NSTextField
 
     private var draftKeys: [String: String]
+    private var draftBaseUrls: [String: String]
     private var verifiedModels: [String: String]
     private var testStates: [String: ProviderTestState] = [:]
     private var activeSlot: String
+    private var visiblePresets: [(name: String, slot: String, provider: String, baseUrl: String, model: String)] = []
 
-    // (providerFormat, baseUrl, model, allKeys, verifiedModels, lang)
-    var onSave: ((String, String, String, [String: String], [String: String], String) -> Void)?
+    // (providerFormat, baseUrl, model, allKeys, verifiedModels, customBaseUrls, lang)
+    var onSave: ((String, String, String, [String: String], [String: String], [String: String], String) -> Void)?
 
-    private let providerSlots: [(slot: String, label: String, defaultPresetIdx: Int)] = [
-        ("gemini", "Gemini", 0),
-        ("groq", "Groq", 2),
-        ("openai", "OpenAI", 4),
-        ("openrouter", "OpenRouter", 6),
-        ("dashscope", "DashScope", 10),
-        ("siliconflow", "SiliconFlow", 11),
-        ("custom", "Custom", 13),
+    private let providerSlots: [(slot: String, label: String)] = [
+        ("gemini", "Gemini"),
+        ("groq", "Groq"),
+        ("openai", "OpenAI"),
+        ("openrouter", "OpenRouter"),
+        ("dashscope", "DashScope"),
+        ("siliconflow", "SiliconFlow"),
+        ("custom", "Custom"),
     ]
 
     private let presets: [(name: String, slot: String, provider: String, baseUrl: String, model: String)] = [
-        ("Google Gemini 2.5 Flash (Free Tier · Best Context)", "gemini", "gemini", "https://generativelanguage.googleapis.com", "gemini-2.5-flash"),
-        ("Google Gemini 2.5 Pro (Max Accuracy · All Languages)", "gemini", "gemini", "https://generativelanguage.googleapis.com", "gemini-2.5-pro"),
-        ("Groq Whisper v3 Turbo (Free Tier · ~200x Speed)", "groq", "openai", "https://api.groq.com/openai/v1", "whisper-large-v3-turbo"),
-        ("Groq Whisper v3 (Free Tier · High Multilingual)", "groq", "openai", "https://api.groq.com/openai/v1", "whisper-large-v3"),
-        ("OpenAI gpt-4o-transcribe (Best OpenAI Context)", "openai", "openai", "https://api.openai.com/v1", "gpt-4o-transcribe"),
-        ("OpenAI gpt-4o-mini-transcribe (Fast & Low Cost)", "openai", "openai", "https://api.openai.com/v1", "gpt-4o-mini-transcribe"),
-        ("OpenRouter · Mistral Voxtral Small 24B (Open-Source · SOTA)", "openrouter", "chat_audio", "https://openrouter.ai/api/v1", "mistralai/voxtral-small-24b-2507"),
-        ("OpenRouter · Qwen3.8 Omni Flash (Best Open CN+EN Context)", "openrouter", "chat_audio", "https://openrouter.ai/api/v1", "qwen/qwen3.8-omni-flash"),
-        ("OpenRouter · OpenAI GPT Audio (No OpenAI Key Needed)", "openrouter", "chat_audio", "https://openrouter.ai/api/v1", "openai/gpt-audio"),
-        ("OpenRouter · NVIDIA Nemotron 3 Omni (Free · Open-Weights)", "openrouter", "chat_audio", "https://openrouter.ai/api/v1", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"),
-        ("Alibaba DashScope Qwen3-ASR-Flash (CN + EN)", "dashscope", "chat_audio", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen3-asr-flash"),
-        ("SiliconFlow SenseVoiceSmall (CN + EN Fast)", "siliconflow", "openai", "https://api.siliconflow.cn/v1", "FunAudioLLM/SenseVoiceSmall"),
-        ("SiliconFlow TeleSpeechASR (Chinese)", "siliconflow", "openai", "https://api.siliconflow.cn/v1", "TeleAI/TeleSpeechASR"),
-        ("Custom OpenAI-Compatible Endpoint", "custom", "openai", "", ""),
+        ("Gemini 2.5 Pro · #1 Context", "gemini", "gemini", "https://generativelanguage.googleapis.com", "gemini-2.5-pro"),
+        ("Gemini 2.5 Flash · Fast · Free", "gemini", "gemini", "https://generativelanguage.googleapis.com", "gemini-2.5-flash"),
+        ("Whisper v3 Turbo · #4 Fastest · Free", "groq", "openai", "https://api.groq.com/openai/v1", "whisper-large-v3-turbo"),
+        ("Whisper v3 · Multilingual · Free", "groq", "openai", "https://api.groq.com/openai/v1", "whisper-large-v3"),
+        ("gpt-4o-transcribe · Best OpenAI", "openai", "openai", "https://api.openai.com/v1", "gpt-4o-transcribe"),
+        ("gpt-4o-mini-transcribe · Fast", "openai", "openai", "https://api.openai.com/v1", "gpt-4o-mini-transcribe"),
+        ("Qwen3.8 Omni Flash · #2 CN+EN", "openrouter", "chat_audio", "https://openrouter.ai/api/v1", "qwen/qwen3.8-omni-flash"),
+        ("Voxtral Small 24B · #3 Open-Source", "openrouter", "chat_audio", "https://openrouter.ai/api/v1", "mistralai/voxtral-small-24b-2507"),
+        ("Nemotron 3 Omni · Free · Open", "openrouter", "chat_audio", "https://openrouter.ai/api/v1", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"),
+        ("GPT Audio Mini · Compact", "openrouter", "chat_audio", "https://openrouter.ai/api/v1", "openai/gpt-audio-mini"),
+        ("GPT Audio · High Quality", "openrouter", "chat_audio", "https://openrouter.ai/api/v1", "openai/gpt-audio"),
+        ("Qwen3-ASR-Flash · #2 Best CN+EN", "dashscope", "chat_audio", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen3-asr-flash"),
+        ("SenseVoiceSmall · Fast CN+EN", "siliconflow", "openai", "https://api.siliconflow.cn/v1", "FunAudioLLM/SenseVoiceSmall"),
+        ("TeleSpeechASR · Chinese", "siliconflow", "openai", "https://api.siliconflow.cn/v1", "TeleAI/TeleSpeechASR"),
+        ("Custom OpenAI-Compatible", "custom", "openai", "", ""),
     ]
 
     init(settings: AppSettings, savedKeys: [String: String]) {
         self.draftKeys = savedKeys
+        self.draftBaseUrls = settings.provider_base_urls
         self.verifiedModels = settings.verified_providers
         self.activeSlot = providerVaultSlot(provider: settings.api_provider, baseUrl: settings.api_base_url)
+        if !settings.api_base_url.isEmpty {
+            self.draftBaseUrls[self.activeSlot] = settings.api_base_url
+        }
 
         let w: CGFloat = 500
         let h: CGFloat = 450
@@ -1883,20 +1895,13 @@ class APIConfigPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
                 title: item.label
             )
             pill.onClick = { [weak self] in
-                self?.switchToProviderSlot(item.slot, defaultPresetIdx: item.defaultPresetIdx)
+                self?.switchToProviderSlot(item.slot)
             }
             vib.addSubview(pill)
             providerPills.append(pill)
         }
 
-        rebuildPresetMenu()
-        if let matchIdx = presets.firstIndex(where: { $0.provider == settings.api_provider && $0.baseUrl == settings.api_base_url && $0.model == settings.api_model }) {
-            presetPopup.selectItem(at: matchIdx)
-        } else if let slotIdx = presets.firstIndex(where: { $0.slot == activeSlot }) {
-            presetPopup.selectItem(at: slotIdx)
-        } else {
-            presetPopup.selectItem(at: presets.count - 1)
-        }
+        rebuildPresetMenu(selectingModel: settings.api_model)
         presetPopup.target = self
         presetPopup.action = #selector(handlePresetChange)
         providerSeg.selectedSegment = settings.api_provider == "gemini" ? 1 : (settings.api_provider == "chat_audio" ? 2 : 0)
@@ -1962,7 +1967,7 @@ class APIConfigPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         }
     }
 
-    private func commitCurrentKeyDraft() {
+    private func commitCurrentDrafts() {
         let newVal = apiKeyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let oldVal = (draftKeys[activeSlot] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if newVal.isEmpty {
@@ -1974,56 +1979,65 @@ class APIConfigPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             testStates[activeSlot] = .unknown
             verifiedModels.removeValue(forKey: activeSlot)
         }
+        let baseVal = baseUrlField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !baseVal.isEmpty {
+            draftBaseUrls[activeSlot] = baseVal
+        }
     }
 
     func controlTextDidChange(_ obj: Notification) {
         if let tf = obj.object as? NSTextField, tf === apiKeyField {
-            commitCurrentKeyDraft()
+            commitCurrentDrafts()
             refreshVaultIndicators()
         }
     }
 
-    private func switchToProviderSlot(_ newSlot: String, defaultPresetIdx: Int) {
-        commitCurrentKeyDraft()
+    private func switchToProviderSlot(_ newSlot: String) {
+        commitCurrentDrafts()
         activeSlot = newSlot
-        if defaultPresetIdx >= 0 && defaultPresetIdx < presets.count {
-            presetPopup.selectItem(at: defaultPresetIdx)
-            let p = presets[defaultPresetIdx]
-            providerSeg.selectedSegment = p.provider == "gemini" ? 1 : (p.provider == "chat_audio" ? 2 : 0)
-            if !p.baseUrl.isEmpty { baseUrlField.stringValue = p.baseUrl }
-            if !p.model.isEmpty { modelField.stringValue = p.model }
+        rebuildPresetMenu(selectingModel: nil)
+        if let first = visiblePresets.first {
+            providerSeg.selectedSegment = first.provider == "gemini" ? 1 : (first.provider == "chat_audio" ? 2 : 0)
+            let savedBase = draftBaseUrls[newSlot] ?? ""
+            baseUrlField.stringValue = !savedBase.isEmpty ? savedBase : first.baseUrl
+            modelField.stringValue = first.model
         }
         apiKeyField.stringValue = draftKeys[activeSlot] ?? ""
         refreshVaultIndicators()
     }
 
     @objc private func handlePresetChange() {
-        commitCurrentKeyDraft()
+        commitCurrentDrafts()
         let idx = presetPopup.indexOfSelectedItem
-        guard idx >= 0 && idx < presets.count else { return }
-        let p = presets[idx]
-        activeSlot = p.slot
+        guard idx >= 0 && idx < visiblePresets.count else { return }
+        let p = visiblePresets[idx]
         providerSeg.selectedSegment = p.provider == "gemini" ? 1 : (p.provider == "chat_audio" ? 2 : 0)
-        if !p.baseUrl.isEmpty { baseUrlField.stringValue = p.baseUrl }
+        let savedBase = draftBaseUrls[p.slot] ?? ""
+        if !savedBase.isEmpty {
+            baseUrlField.stringValue = savedBase
+        } else if !p.baseUrl.isEmpty {
+            baseUrlField.stringValue = p.baseUrl
+        }
         if !p.model.isEmpty { modelField.stringValue = p.model }
         if langField.stringValue.trimmingCharacters(in: .whitespaces).isEmpty || langField.stringValue == "zh" {
             langField.stringValue = "auto"
         }
-        apiKeyField.stringValue = draftKeys[activeSlot] ?? ""
         refreshVaultIndicators()
     }
 
-    private func rebuildPresetMenu() {
-        let prevSel = presetPopup.indexOfSelectedItem
+    private func rebuildPresetMenu(selectingModel targetModel: String?) {
+        visiblePresets = presets.filter { $0.slot == activeSlot }
         presetPopup.removeAllItems()
-        for p in presets {
+        for p in visiblePresets {
             presetPopup.addItem(withTitle: p.name)
             if let item = presetPopup.lastItem {
                 item.image = providerBrandIcon(forSlot: p.slot, size: 15)
             }
         }
-        if prevSel >= 0 && prevSel < presets.count {
-            presetPopup.selectItem(at: prevSel)
+        if let tm = targetModel, let idx = visiblePresets.firstIndex(where: { $0.model == tm }) {
+            presetPopup.selectItem(at: idx)
+        } else if !visiblePresets.isEmpty {
+            presetPopup.selectItem(at: 0)
         }
     }
 
@@ -2149,7 +2163,7 @@ class APIConfigPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     }
 
     @objc private func handleTest() {
-        commitCurrentKeyDraft()
+        commitCurrentDrafts()
         let provider = selectedProviderString()
         let base = baseUrlField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let model = modelField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2189,7 +2203,7 @@ class APIConfigPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     }
 
     @objc private func handleTestAll() {
-        commitCurrentKeyDraft()
+        commitCurrentDrafts()
         let toTest = providerSlots.filter { !(draftKeys[$0.slot] ?? "").isEmpty }
         guard !toTest.isEmpty else {
             statusLbl.stringValue = "No saved provider keys to test yet."
@@ -2210,9 +2224,12 @@ class APIConfigPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
         for item in toTest {
             guard let key = draftKeys[item.slot], !key.isEmpty else { continue }
-            let p = presets[item.defaultPresetIdx]
+            guard let p = presets.first(where: { $0.slot == item.slot }) else { continue }
             let useProvider = (item.slot == activeSlot) ? selectedProviderString() : p.provider
-            let useBase = (item.slot == activeSlot && !baseUrlField.stringValue.isEmpty) ? baseUrlField.stringValue : p.baseUrl
+            let savedBase = draftBaseUrls[item.slot] ?? ""
+            let useBase = (item.slot == activeSlot && !baseUrlField.stringValue.isEmpty)
+                ? baseUrlField.stringValue
+                : (!savedBase.isEmpty ? savedBase : p.baseUrl)
             let useModel = (item.slot == activeSlot && !modelField.stringValue.isEmpty) ? modelField.stringValue : p.model
             guard !useBase.isEmpty else { continue }
 
@@ -2251,12 +2268,12 @@ class APIConfigPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     }
 
     @objc private func handleSave() {
-        commitCurrentKeyDraft()
+        commitCurrentDrafts()
         let provider = selectedProviderString()
         let base = baseUrlField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let model = modelField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let lang = langField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        onSave?(provider, base, model, draftKeys, verifiedModels, lang.isEmpty ? "auto" : lang)
+        onSave?(provider, base, model, draftKeys, verifiedModels, draftBaseUrls, lang.isEmpty ? "auto" : lang)
         panel.orderOut(nil)
     }
 }
@@ -2290,6 +2307,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var mLangEN: NSMenuItem!
     var mLangZH: NSMenuItem!
     var mLangOrig: NSMenuItem!
+    var mResBest: NSMenuItem!
+    var mRes1080: NSMenuItem!
+    var mRes720: NSMenuItem!
+    var mRes480: NSMenuItem!
     var mAnimWave: NSMenuItem!
     var mAnimDot: NSMenuItem!
     var mSrt: NSMenuItem!
@@ -2314,6 +2335,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // Universal Link Paste UI (Phase 2: Douyin · XHS · Bilibili · YouTube)
     var linkTextField: NSTextField!
+    var linkQualityBtn: CompactPillButton!
     var linkLangBtn: CompactPillButton!
     var linkStatusLbl: NSTextField!
     var linkProgressFill: NSView!
@@ -2758,6 +2780,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         langSub.addItem(mLangOrig)
         langParent.submenu = langSub
 
+        let resParent = NSMenuItem(title: "Video Resolution", action: nil, keyEquivalent: "")
+        let resSub = NSMenu()
+        mResBest = makeMenuItem("Best (4K / Max)", #selector(handleResBest))
+        mRes1080 = makeMenuItem("1080p HD (Default)", #selector(handleRes1080))
+        mRes720 = makeMenuItem("720p HD", #selector(handleRes720))
+        mRes480 = makeMenuItem("480p Compact", #selector(handleRes480))
+        resSub.addItem(mResBest)
+        resSub.addItem(mRes1080)
+        resSub.addItem(mRes720)
+        resSub.addItem(mRes480)
+        resParent.submenu = resSub
+
         mSrt = makeMenuItem("SRT / VTT Subtitles", #selector(handleMenuSrtToggle))
         mCopy = makeMenuItem("Auto-Copy Clipboard", #selector(handleMenuCopyToggle))
 
@@ -2772,6 +2806,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu.addItem(NSMenuItem.separator())
         menu.addItem(modelParent)
         menu.addItem(langParent)
+        menu.addItem(resParent)
         menu.addItem(animParent)
         menu.addItem(mSrt)
         menu.addItem(mCopy)
@@ -2946,14 +2981,24 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         linkView.isHidden = true
         vib.addSubview(linkView)
 
-        let linkHint = NSTextField(labelWithString: "Douyin · XHS · Bili · YT")
-        linkHint.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        let linkHint = NSTextField(labelWithString: "Douyin·XHS·YT")
+        linkHint.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
         linkHint.textColor = INK_SECONDARY
-        linkHint.frame = NSRect(x: 18, y: contentH - 20, width: 152, height: 15)
+        linkHint.frame = NSRect(x: 18, y: contentH - 20, width: 92, height: 15)
         linkView.addSubview(linkHint)
 
+        linkQualityBtn = CompactPillButton(
+            frame: NSRect(x: 112, y: contentH - 23, width: 62, height: 22),
+            symbol: "sparkles.tv",
+            title: "1080p",
+            tooltip: "Max video resolution (Click to cycle: 1080p / Best 4K / 720p / 480p)",
+            accent: ACCENT_TEAL
+        )
+        linkQualityBtn.onClick = { [weak self] in self?.cyclePreferredResolution() }
+        linkView.addSubview(linkQualityBtn)
+
         linkLangBtn = CompactPillButton(
-            frame: NSRect(x: w - 166, y: contentH - 23, width: 52, height: 22),
+            frame: NSRect(x: 178, y: contentH - 23, width: 52, height: 22),
             symbol: "globe",
             title: "EN",
             tooltip: "Preferred audio & caption language (Click to cycle: EN / ZH / Orig)",
@@ -2963,7 +3008,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         linkView.addSubview(linkLangBtn)
 
         let pasteBtn = CompactPillButton(
-            frame: NSRect(x: w - 110, y: contentH - 23, width: 48, height: 22),
+            frame: NSRect(x: 234, y: contentH - 23, width: 50, height: 22),
             symbol: nil,
             title: "Paste",
             tooltip: "Paste link or share text from clipboard",
@@ -2973,7 +3018,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         linkView.addSubview(pasteBtn)
 
         let linkClearBtn = CompactPillButton(
-            frame: NSRect(x: w - 58, y: contentH - 23, width: 40, height: 22),
+            frame: NSRect(x: 288, y: contentH - 23, width: 46, height: 22),
             symbol: nil,
             title: "Clear",
             tooltip: "Clear link field",
@@ -3302,6 +3347,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         mLangZH.state = pref == "zh" ? .on : .off
         mLangOrig.state = pref == "original" ? .on : .off
 
+        let res = settings.preferred_resolution
+        let resBadge = res == "best" ? "4K+" : "\(res)p"
+        linkQualityBtn.updateTitle(resBadge)
+        mResBest.state = res == "best" ? .on : .off
+        mRes1080.state = res == "1080" ? .on : .off
+        mRes720.state = res == "720" ? .on : .off
+        mRes480.state = res == "480" ? .on : .off
+
         folderRow.setPath(settings.download_dir)
 
         let feedCount = capturedVideos.count
@@ -3361,6 +3414,28 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func setPreferredLang(_ lang: String) {
         settings.preferred_lang = lang
+        saveSettings()
+        refreshUI()
+    }
+
+    @objc func handleResBest() { setPreferredResolution("best") }
+    @objc func handleRes1080() { setPreferredResolution("1080") }
+    @objc func handleRes720() { setPreferredResolution("720") }
+    @objc func handleRes480() { setPreferredResolution("480") }
+
+    func cyclePreferredResolution() {
+        let next: String
+        switch settings.preferred_resolution {
+        case "1080": next = "best"
+        case "best": next = "720"
+        case "720":  next = "480"
+        default:     next = "1080"
+        }
+        setPreferredResolution(next)
+    }
+
+    func setPreferredResolution(_ res: String) {
+        settings.preferred_resolution = res
         saveSettings()
         refreshUI()
     }
@@ -3469,12 +3544,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: pythonBin)
             let prefLang = self.settings.preferred_lang
+            let prefRes = self.settings.preferred_resolution
             proc.arguments = [
                 scriptURL.path,
                 rawText,
                 "--out", outRoot.path,
                 "--mode", andTranscribe ? "audio" : "video",
-                "--lang", prefLang
+                "--lang", prefLang,
+                "--quality", prefRes
             ]
             var env = ProcessInfo.processInfo.environment
             env["PATH"] = ENV_PATH
@@ -4139,13 +4216,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func handleOpenAPIConfig() {
         let existingKeys = loadAllAPIKeys(fallbackProvider: settings.api_provider, fallbackBaseUrl: settings.api_base_url)
         let sheet = APIConfigPanel(settings: settings, savedKeys: existingKeys)
-        sheet.onSave = { [weak self] provider, baseUrl, model, allKeys, verified, lang in
+        sheet.onSave = { [weak self] provider, baseUrl, model, allKeys, verified, customBaseUrls, lang in
             guard let self = self else { return }
             self.settings.api_provider = provider
             if !baseUrl.isEmpty { self.settings.api_base_url = baseUrl }
             if !model.isEmpty { self.settings.api_model = model }
             self.settings.api_language = lang
             self.settings.verified_providers = verified
+            self.settings.provider_base_urls = customBaseUrls
             saveAllAPIKeys(allKeys)
             let activeSlot = providerVaultSlot(provider: self.settings.api_provider, baseUrl: self.settings.api_base_url)
             if !(allKeys[activeSlot] ?? "").isEmpty {
