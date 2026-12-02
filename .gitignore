@@ -25,6 +25,8 @@ node_modules/
 # Secrets, private CAs & local configs
 .env
 .env.*
+.api_key
+.api_keys.json
 *.key
 *.pem
 *.crt

@@ -20,6 +20,7 @@ let INBOX_URL = ROOT_URL.appendingPathComponent("inbox")
 let LOGS_URL = ROOT_URL.appendingPathComponent("logs")
 let SETTINGS_URL = ROOT_URL.appendingPathComponent("settings.json")
 let API_KEY_URL = ROOT_URL.appendingPathComponent(".api_key")
+let API_KEYS_URL = ROOT_URL.appendingPathComponent(".api_keys.json")
 let VENV_PYTHON = ROOT_URL.appendingPathComponent(".venv/bin/python").path
 let ASR_BIN = ROOT_URL.appendingPathComponent(".venv/bin/mlx-qwen3-asr").path
 let WX_DIR = ROOT_URL.appendingPathComponent("tools/wx_channels_download").path
@@ -179,11 +180,12 @@ struct AppSettings: Codable {
     var auto_copy: Bool = true
     var menu_anim_style: String = "wave" // "wave" or "dot"
     var download_dir: String = defaultDownloadDirPath()
-    var api_provider: String = "openai" // "openai" (OpenAI-compatible) or "gemini"
+    var api_provider: String = "openai" // "openai" (OpenAI-compatible), "gemini", or "chat_audio"
     var api_base_url: String = "https://api.openai.com/v1"
     var api_model: String = "gpt-4o-mini-transcribe"
     var api_language: String = "auto"
     var preferred_lang: String = "en" // "en" (Prefer English), "zh" (Prefer Chinese), "original"
+    var verified_providers: [String: String] = [:] // Non-secret map: vaultSlot -> last verified model
 
     init() {}
     init(from decoder: Decoder) throws {
@@ -202,28 +204,95 @@ struct AppSettings: Codable {
         api_language = (try? c.decode(String.self, forKey: .api_language)) ?? "auto"
         let decodedPref = (try? c.decode(String.self, forKey: .preferred_lang)) ?? ""
         preferred_lang = ["en", "zh", "original"].contains(decodedPref) ? decodedPref : "en"
+        verified_providers = (try? c.decode([String: String].self, forKey: .verified_providers)) ?? [:]
     }
 }
 
-func loadAPIKey() -> String {
-    if let env = ProcessInfo.processInfo.environment["SIPHON_API_KEY"], !env.isEmpty {
-        return env.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-    if let raw = try? String(contentsOf: API_KEY_URL, encoding: .utf8) {
-        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-    return ""
+/// Maps a Cloud ASR format + Base URL to a stable per-provider key vault slot.
+func providerVaultSlot(provider: String, baseUrl: String) -> String {
+    let low = baseUrl.lowercased()
+    if provider == "gemini" || low.contains("generativelanguage.googleapis.com") { return "gemini" }
+    if low.contains("api.groq.com") { return "groq" }
+    if low.contains("api.openai.com") { return "openai" }
+    if low.contains("dashscope.aliyuncs.com") { return "dashscope" }
+    if low.contains("siliconflow.cn") { return "siliconflow" }
+    return "custom"
 }
 
-func saveAPIKey(_ key: String) {
-    let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+func providerDisplayName(_ slot: String) -> String {
+    switch slot {
+    case "gemini": return "Gemini"
+    case "groq": return "Groq"
+    case "openai": return "OpenAI"
+    case "dashscope": return "DashScope"
+    case "siliconflow": return "SiliconFlow"
+    default: return "Custom"
+    }
+}
+
+func maskAPIKey(_ key: String) -> String {
+    let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
+    if k.isEmpty { return "" }
+    if k.count <= 8 { return String(repeating: "•", count: k.count) }
+    return "\(k.prefix(4))…\(k.suffix(4))"
+}
+
+func loadAllAPIKeys(fallbackProvider: String = "", fallbackBaseUrl: String = "") -> [String: String] {
     let fm = FileManager.default
-    if trimmed.isEmpty {
+    if let data = try? Data(contentsOf: API_KEYS_URL),
+       let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
+        return decoded.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+    // One-time auto-migration from legacy single ~/Siphon/.api_key
+    if let legacy = try? String(contentsOf: API_KEY_URL, encoding: .utf8) {
+        let trimmed = legacy.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            let inferredSlot: String
+            if trimmed.hasPrefix("gsk_") {
+                inferredSlot = "groq"
+            } else if trimmed.hasPrefix("AIza") {
+                inferredSlot = "gemini"
+            } else if !fallbackBaseUrl.isEmpty || !fallbackProvider.isEmpty {
+                inferredSlot = providerVaultSlot(provider: fallbackProvider, baseUrl: fallbackBaseUrl)
+            } else {
+                inferredSlot = "openai"
+            }
+            let migrated = [inferredSlot: trimmed]
+            saveAllAPIKeys(migrated)
+            try? fm.removeItem(at: API_KEY_URL)
+            return migrated
+        }
+    }
+    return [:]
+}
+
+func saveAllAPIKeys(_ keys: [String: String]) {
+    let fm = FileManager.default
+    var cleaned: [String: String] = [:]
+    for (k, v) in keys {
+        let t = v.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !t.isEmpty { cleaned[k] = t }
+    }
+    if cleaned.isEmpty {
+        try? fm.removeItem(at: API_KEYS_URL)
         try? fm.removeItem(at: API_KEY_URL)
         return
     }
-    try? trimmed.write(to: API_KEY_URL, atomically: true, encoding: .utf8)
-    try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: API_KEY_URL.path)
+    let enc = JSONEncoder()
+    enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+    if let data = try? enc.encode(cleaned) {
+        try? data.write(to: API_KEYS_URL, options: .atomic)
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: API_KEYS_URL.path)
+    }
+}
+
+func loadAPIKey(forProvider provider: String, baseUrl: String) -> String {
+    if let env = ProcessInfo.processInfo.environment["SIPHON_API_KEY"], !env.isEmpty {
+        return env.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    let all = loadAllAPIKeys(fallbackProvider: provider, fallbackBaseUrl: baseUrl)
+    let slot = providerVaultSlot(provider: provider, baseUrl: baseUrl)
+    return all[slot] ?? ""
 }
 
 func findExecutable(_ name: String) -> String {
@@ -1524,60 +1593,180 @@ class EngineBarControl: NSControl {
     }
 }
 
-// MARK: - External ASR API Configuration Panel
+// MARK: - External ASR API Configuration Panel (Multi-Provider Vault + Live Verification)
 
-class APIConfigPanel: NSObject, NSWindowDelegate {
+enum ProviderTestState {
+    case unknown
+    case testing
+    case connected
+    case failed(String)
+}
+
+class ProviderVaultPill: NSControl {
+    let slot: String
+    private let titleText: String
+    private var isHovered = false
+    private var trackingArea: NSTrackingArea?
+
+    var isSelectedSlot: Bool = false { didSet { needsDisplay = true } }
+    var hasKey: Bool = false { didSet { needsDisplay = true } }
+    var testState: ProviderTestState = .unknown { didSet { needsDisplay = true } }
+    var onClick: (() -> Void)?
+
+    init(frame: NSRect, slot: String, title: String) {
+        self.slot = slot
+        self.titleText = title
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.cornerRadius = 8
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let ta = trackingArea { removeTrackingArea(ta) }
+        trackingArea = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self, userInfo: nil)
+        addTrackingArea(trackingArea!)
+    }
+
+    override func mouseEntered(with event: NSEvent) { isHovered = true; needsDisplay = true }
+    override func mouseExited(with event: NSEvent) { isHovered = false; needsDisplay = true }
+    override func mouseUp(with event: NSEvent) {
+        if bounds.contains(convert(event.locationInWindow, from: nil)) { onClick?() }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.75, dy: 0.75), xRadius: 8, yRadius: 8)
+        let badgeColor: NSColor?
+        let prefix: String
+        switch testState {
+        case .connected:
+            badgeColor = ACCENT_TEAL
+            prefix = "✓ "
+        case .failed:
+            badgeColor = .systemRed
+            prefix = "✗ "
+        case .testing:
+            badgeColor = ACCENT_GOLD
+            prefix = "… "
+        case .unknown:
+            if hasKey {
+                badgeColor = ACCENT_GOLD
+                prefix = "• "
+            } else {
+                badgeColor = nil
+                prefix = ""
+            }
+        }
+
+        if isSelectedSlot {
+            (badgeColor ?? ACCENT_TEAL).withAlphaComponent(0.22).setFill()
+            path.fill()
+            (badgeColor ?? ACCENT_TEAL).withAlphaComponent(0.85).setStroke()
+            path.lineWidth = 1.5
+            path.stroke()
+        } else {
+            (isHovered ? SURFACE_HOVER : SURFACE_FILL).setFill()
+            path.fill()
+            if let bc = badgeColor {
+                bc.withAlphaComponent(0.45).setStroke()
+            } else {
+                SURFACE_OUTER_HAIRLINE.setStroke()
+            }
+            path.lineWidth = 1.0
+            path.stroke()
+        }
+
+        let attrStr = NSMutableAttributedString()
+        if !prefix.isEmpty, let bc = badgeColor {
+            attrStr.append(NSAttributedString(string: prefix, attributes: [
+                .font: NSFont.systemFont(ofSize: 10.5, weight: .bold),
+                .foregroundColor: bc
+            ]))
+        }
+        attrStr.append(NSAttributedString(string: titleText, attributes: [
+            .font: NSFont.systemFont(ofSize: 10.5, weight: (isSelectedSlot || hasKey) ? .semibold : .medium),
+            .foregroundColor: (isSelectedSlot || hasKey) ? INK_PRIMARY : INK_SECONDARY
+        ]))
+        let sz = attrStr.size()
+        attrStr.draw(at: NSPoint(x: bounds.midX - sz.width / 2, y: bounds.midY - sz.height / 2))
+    }
+}
+
+class APIConfigPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private let panel: NSWindow
+    private var providerPills: [ProviderVaultPill] = []
     private let presetPopup: NSPopUpButton
     private let providerSeg: NSSegmentedControl
     private let baseUrlField: NSTextField
     private let modelField: NSTextField
     private let apiKeyField: NSSecureTextField
+    private let keyBadgeLbl: NSTextField
     private let langField: NSTextField
     private let statusLbl: NSTextField
 
-    var onSave: ((String, String, String, String, String) -> Void)?
+    private var draftKeys: [String: String]
+    private var verifiedModels: [String: String]
+    private var testStates: [String: ProviderTestState] = [:]
+    private var activeSlot: String
 
-    private let presets: [(name: String, provider: String, baseUrl: String, model: String)] = [
-        ("Google Gemini 2.5 Flash (Free Tier · Best Context)", "gemini", "https://generativelanguage.googleapis.com", "gemini-2.5-flash"),
-        ("Google Gemini 2.5 Pro (Max Accuracy · All Languages)", "gemini", "https://generativelanguage.googleapis.com", "gemini-2.5-pro"),
-        ("Groq Whisper v3 Turbo (Free Tier · ~200x Speed)", "openai", "https://api.groq.com/openai/v1", "whisper-large-v3-turbo"),
-        ("Groq Whisper v3 (Free Tier · High Multilingual)", "openai", "https://api.groq.com/openai/v1", "whisper-large-v3"),
-        ("OpenAI gpt-4o-transcribe (Best OpenAI Context)", "openai", "https://api.openai.com/v1", "gpt-4o-transcribe"),
-        ("OpenAI gpt-4o-mini-transcribe (Fast & Low Cost)", "openai", "https://api.openai.com/v1", "gpt-4o-mini-transcribe"),
-        ("Alibaba DashScope Qwen3-ASR-Flash (CN + EN)", "chat_audio", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen3-asr-flash"),
-        ("SiliconFlow SenseVoiceSmall (CN + EN Fast)", "openai", "https://api.siliconflow.cn/v1", "FunAudioLLM/SenseVoiceSmall"),
-        ("SiliconFlow TeleSpeechASR (Chinese)", "openai", "https://api.siliconflow.cn/v1", "TeleAI/TeleSpeechASR"),
-        ("Custom OpenAI-Compatible Endpoint", "openai", "", ""),
+    // (providerFormat, baseUrl, model, allKeys, verifiedModels, lang)
+    var onSave: ((String, String, String, [String: String], [String: String], String) -> Void)?
+
+    private let providerSlots: [(slot: String, label: String, defaultPresetIdx: Int)] = [
+        ("gemini", "Gemini", 0),
+        ("groq", "Groq", 2),
+        ("openai", "OpenAI", 4),
+        ("dashscope", "DashScope", 6),
+        ("siliconflow", "SiliconFlow", 7),
+        ("custom", "Custom", 9),
     ]
 
-    init(settings: AppSettings, currentKey: String) {
-        let w: CGFloat = 432
-        let h: CGFloat = 342
+    private let presets: [(name: String, slot: String, provider: String, baseUrl: String, model: String)] = [
+        ("Google Gemini 2.5 Flash (Free Tier · Best Context)", "gemini", "gemini", "https://generativelanguage.googleapis.com", "gemini-2.5-flash"),
+        ("Google Gemini 2.5 Pro (Max Accuracy · All Languages)", "gemini", "gemini", "https://generativelanguage.googleapis.com", "gemini-2.5-pro"),
+        ("Groq Whisper v3 Turbo (Free Tier · ~200x Speed)", "groq", "openai", "https://api.groq.com/openai/v1", "whisper-large-v3-turbo"),
+        ("Groq Whisper v3 (Free Tier · High Multilingual)", "groq", "openai", "https://api.groq.com/openai/v1", "whisper-large-v3"),
+        ("OpenAI gpt-4o-transcribe (Best OpenAI Context)", "openai", "openai", "https://api.openai.com/v1", "gpt-4o-transcribe"),
+        ("OpenAI gpt-4o-mini-transcribe (Fast & Low Cost)", "openai", "openai", "https://api.openai.com/v1", "gpt-4o-mini-transcribe"),
+        ("Alibaba DashScope Qwen3-ASR-Flash (CN + EN)", "dashscope", "chat_audio", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen3-asr-flash"),
+        ("SiliconFlow SenseVoiceSmall (CN + EN Fast)", "siliconflow", "openai", "https://api.siliconflow.cn/v1", "FunAudioLLM/SenseVoiceSmall"),
+        ("SiliconFlow TeleSpeechASR (Chinese)", "siliconflow", "openai", "https://api.siliconflow.cn/v1", "TeleAI/TeleSpeechASR"),
+        ("Custom OpenAI-Compatible Endpoint", "custom", "openai", "", ""),
+    ]
+
+    init(settings: AppSettings, savedKeys: [String: String]) {
+        self.draftKeys = savedKeys
+        self.verifiedModels = settings.verified_providers
+        self.activeSlot = providerVaultSlot(provider: settings.api_provider, baseUrl: settings.api_base_url)
+
+        let w: CGFloat = 486
+        let h: CGFloat = 414
         panel = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: w, height: h),
             styleMask: [.titled, .closable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
-        panel.title = "Cloud ASR API"
+        panel.title = "Cloud ASR API Vault"
         panel.titlebarAppearsTransparent = true
         panel.isMovableByWindowBackground = true
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.isReleasedWhenClosed = false
 
-        let glassPair = makeLiquidGlassBackdrop(frame: NSRect(x: 0, y: 0, width: w, height: h), cornerRadius: 16)
+        let glassPair = makeLiquidGlassBackdrop(frame: NSRect(x: 0, y: 0, width: w, height: h), cornerRadius: 20)
         panel.contentView = glassPair.root
         let vib = glassPair.content
 
-        let titleLbl = NSTextField(labelWithString: "External Cloud ASR API")
-        titleLbl.font = NSFont.systemFont(ofSize: 15, weight: .bold)
+        let titleLbl = NSTextField(labelWithString: "External Cloud ASR APIs")
+        titleLbl.font = NSFont.systemFont(ofSize: 15.5, weight: .bold)
         titleLbl.textColor = INK_PRIMARY
         titleLbl.frame = NSRect(x: 20, y: h - 50, width: w - 40, height: 20)
         vib.addSubview(titleLbl)
 
-        let subLbl = NSTextField(labelWithString: "Gemini, Groq (free), OpenAI, Qwen3-ASR, SiliconFlow, or any custom endpoint.")
+        let subLbl = NSTextField(labelWithString: "Save keys independently per provider (✓ verified · • saved · stored chmod 600).")
         subLbl.font = NSFont.systemFont(ofSize: 11, weight: .regular)
         subLbl.textColor = INK_SECONDARY
         subLbl.frame = NSRect(x: 20, y: h - 68, width: w - 40, height: 15)
@@ -1594,42 +1783,73 @@ class APIConfigPanel: NSObject, NSWindowDelegate {
         let fieldX: CGFloat = 112
         let fieldW: CGFloat = w - fieldX - 20
 
-        presetPopup = NSPopUpButton(frame: NSRect(x: fieldX, y: h - 104, width: fieldW, height: 24), pullsDown: false)
+        presetPopup = NSPopUpButton(frame: NSRect(x: fieldX, y: h - 142, width: fieldW, height: 24), pullsDown: false)
         providerSeg = NSSegmentedControl(labels: ["Audio API", "Gemini", "Chat Audio"], trackingMode: .selectOne, target: nil, action: nil)
-        providerSeg.frame = NSRect(x: fieldX, y: h - 138, width: fieldW, height: 24)
+        providerSeg.frame = NSRect(x: fieldX, y: h - 176, width: fieldW, height: 24)
         providerSeg.setWidth((fieldW - 6) / 3, forSegment: 0)
         providerSeg.setWidth((fieldW - 6) / 3, forSegment: 1)
         providerSeg.setWidth((fieldW - 6) / 3, forSegment: 2)
 
-        baseUrlField = NSTextField(frame: NSRect(x: fieldX, y: h - 172, width: fieldW, height: 22))
+        baseUrlField = NSTextField(frame: NSRect(x: fieldX, y: h - 210, width: fieldW, height: 22))
         baseUrlField.placeholderString = "https://api.groq.com/openai/v1"
         baseUrlField.stringValue = settings.api_base_url
 
-        modelField = NSTextField(frame: NSRect(x: fieldX, y: h - 204, width: fieldW, height: 22))
+        modelField = NSTextField(frame: NSRect(x: fieldX, y: h - 242, width: fieldW, height: 22))
         modelField.placeholderString = "whisper-large-v3-turbo or gemini-2.5-flash"
         modelField.stringValue = settings.api_model
 
-        apiKeyField = NSSecureTextField(frame: NSRect(x: fieldX, y: h - 236, width: fieldW, height: 22))
-        apiKeyField.placeholderString = "Paste API key (⌘V works · stored chmod 600)"
-        apiKeyField.stringValue = currentKey
+        apiKeyField = NSSecureTextField(frame: NSRect(x: fieldX, y: h - 274, width: fieldW, height: 22))
+        apiKeyField.placeholderString = "Paste API key for this provider (⌘V works)"
+        apiKeyField.stringValue = savedKeys[activeSlot] ?? ""
 
-        langField = NSTextField(frame: NSRect(x: fieldX, y: h - 268, width: fieldW, height: 22))
+        keyBadgeLbl = NSTextField(labelWithString: "")
+        keyBadgeLbl.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
+        keyBadgeLbl.lineBreakMode = .byTruncatingTail
+        keyBadgeLbl.frame = NSRect(x: fieldX, y: h - 294, width: fieldW, height: 14)
+
+        langField = NSTextField(frame: NSRect(x: fieldX, y: h - 324, width: fieldW, height: 22))
         langField.placeholderString = "auto (recommended for EN + ZH + all languages)"
         langField.stringValue = settings.api_language.isEmpty ? "auto" : settings.api_language
 
-        statusLbl = NSTextField(labelWithString: "Key stored locally in ~/Siphon/.api_key (chmod 600)")
-        statusLbl.font = NSFont.systemFont(ofSize: 10.5, weight: .regular)
-        statusLbl.textColor = .tertiaryLabelColor
+        statusLbl = NSTextField(labelWithString: "Keys stored locally in ~/Siphon/.api_keys.json (chmod 600)")
+        statusLbl.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        statusLbl.textColor = INK_SECONDARY
         statusLbl.lineBreakMode = .byTruncatingTail
-        statusLbl.frame = NSRect(x: 20, y: 46, width: w - 40, height: 15)
+        statusLbl.frame = NSRect(x: 20, y: 50, width: w - 40, height: 16)
 
         super.init()
 
         panel.delegate = self
+        apiKeyField.delegate = self
 
-        for p in presets { presetPopup.addItem(withTitle: p.name) }
+        // Seed verified status from settings for providers that still have keys saved
+        for (slot, _) in verifiedModels where !(draftKeys[slot] ?? "").isEmpty {
+            testStates[slot] = .connected
+        }
+
+        // Provider Quick-Switch Vault Strip (6 pills showing saved/verified state at a glance)
+        let stripY = h - 106
+        let stripW = w - 40
+        let pillGap: CGFloat = 5
+        let pillW = (stripW - pillGap * CGFloat(providerSlots.count - 1)) / CGFloat(providerSlots.count)
+        for (i, item) in providerSlots.enumerated() {
+            let pill = ProviderVaultPill(
+                frame: NSRect(x: 20 + CGFloat(i) * (pillW + pillGap), y: stripY, width: pillW, height: 26),
+                slot: item.slot,
+                title: item.label
+            )
+            pill.onClick = { [weak self] in
+                self?.switchToProviderSlot(item.slot, defaultPresetIdx: item.defaultPresetIdx)
+            }
+            vib.addSubview(pill)
+            providerPills.append(pill)
+        }
+
+        rebuildPresetTitles()
         if let matchIdx = presets.firstIndex(where: { $0.provider == settings.api_provider && $0.baseUrl == settings.api_base_url && $0.model == settings.api_model }) {
             presetPopup.selectItem(at: matchIdx)
+        } else if let slotIdx = presets.firstIndex(where: { $0.slot == activeSlot }) {
+            presetPopup.selectItem(at: slotIdx)
         } else {
             presetPopup.selectItem(at: presets.count - 1)
         }
@@ -1637,24 +1857,31 @@ class APIConfigPanel: NSObject, NSWindowDelegate {
         presetPopup.action = #selector(handlePresetChange)
         providerSeg.selectedSegment = settings.api_provider == "gemini" ? 1 : (settings.api_provider == "chat_audio" ? 2 : 0)
 
-        addRowLabel("Preset", y: h - 104)
+        addRowLabel("Preset", y: h - 142)
         vib.addSubview(presetPopup)
-        addRowLabel("Format", y: h - 138)
+        addRowLabel("Format", y: h - 176)
         vib.addSubview(providerSeg)
-        addRowLabel("Base URL", y: h - 172)
+        addRowLabel("Base URL", y: h - 210)
         vib.addSubview(baseUrlField)
-        addRowLabel("Model", y: h - 204)
+        addRowLabel("Model", y: h - 242)
         vib.addSubview(modelField)
-        addRowLabel("API Key", y: h - 236)
+        addRowLabel("API Key", y: h - 274)
         vib.addSubview(apiKeyField)
-        addRowLabel("Language", y: h - 268)
+        vib.addSubview(keyBadgeLbl)
+        addRowLabel("Language", y: h - 324)
         vib.addSubview(langField)
         vib.addSubview(statusLbl)
 
         let testBtn = NSButton(title: "Test", target: self, action: #selector(handleTest))
         testBtn.bezelStyle = .rounded
-        testBtn.frame = NSRect(x: 20, y: 14, width: 72, height: 26)
+        testBtn.frame = NSRect(x: 20, y: 14, width: 68, height: 26)
         vib.addSubview(testBtn)
+
+        let testAllBtn = NSButton(title: "Test All", target: self, action: #selector(handleTestAll))
+        testAllBtn.bezelStyle = .rounded
+        testAllBtn.toolTip = "Verify every provider that has a saved API key"
+        testAllBtn.frame = NSRect(x: 94, y: 14, width: 82, height: 26)
+        vib.addSubview(testAllBtn)
 
         let cancelBtn = NSButton(title: "Cancel", target: self, action: #selector(handleCancel))
         cancelBtn.bezelStyle = .rounded
@@ -1666,6 +1893,8 @@ class APIConfigPanel: NSObject, NSWindowDelegate {
         saveBtn.keyEquivalent = "\r"
         saveBtn.frame = NSRect(x: w - 104, y: 14, width: 84, height: 26)
         vib.addSubview(saveBtn)
+
+        refreshVaultIndicators()
     }
 
     func show(relativeTo parent: NSWindow?) {
@@ -1689,80 +1918,294 @@ class APIConfigPanel: NSObject, NSWindowDelegate {
         }
     }
 
+    private func commitCurrentKeyDraft() {
+        let newVal = apiKeyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let oldVal = (draftKeys[activeSlot] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if newVal.isEmpty {
+            draftKeys.removeValue(forKey: activeSlot)
+        } else {
+            draftKeys[activeSlot] = newVal
+        }
+        if newVal != oldVal {
+            testStates[activeSlot] = .unknown
+            verifiedModels.removeValue(forKey: activeSlot)
+        }
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+        if let tf = obj.object as? NSTextField, tf === apiKeyField {
+            commitCurrentKeyDraft()
+            refreshVaultIndicators()
+        }
+    }
+
+    private func switchToProviderSlot(_ newSlot: String, defaultPresetIdx: Int) {
+        commitCurrentKeyDraft()
+        activeSlot = newSlot
+        if defaultPresetIdx >= 0 && defaultPresetIdx < presets.count {
+            presetPopup.selectItem(at: defaultPresetIdx)
+            let p = presets[defaultPresetIdx]
+            providerSeg.selectedSegment = p.provider == "gemini" ? 1 : (p.provider == "chat_audio" ? 2 : 0)
+            if !p.baseUrl.isEmpty { baseUrlField.stringValue = p.baseUrl }
+            if !p.model.isEmpty { modelField.stringValue = p.model }
+        }
+        apiKeyField.stringValue = draftKeys[activeSlot] ?? ""
+        refreshVaultIndicators()
+    }
+
     @objc private func handlePresetChange() {
+        commitCurrentKeyDraft()
         let idx = presetPopup.indexOfSelectedItem
         guard idx >= 0 && idx < presets.count else { return }
         let p = presets[idx]
+        activeSlot = p.slot
         providerSeg.selectedSegment = p.provider == "gemini" ? 1 : (p.provider == "chat_audio" ? 2 : 0)
         if !p.baseUrl.isEmpty { baseUrlField.stringValue = p.baseUrl }
         if !p.model.isEmpty { modelField.stringValue = p.model }
         if langField.stringValue.trimmingCharacters(in: .whitespaces).isEmpty || langField.stringValue == "zh" {
             langField.stringValue = "auto"
         }
+        apiKeyField.stringValue = draftKeys[activeSlot] ?? ""
+        refreshVaultIndicators()
     }
 
-    @objc private func handleTest() {
-        let provider = selectedProviderString()
-        let base = baseUrlField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let model = modelField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let key = apiKeyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func rebuildPresetTitles() {
+        let prevSel = presetPopup.indexOfSelectedItem
+        presetPopup.removeAllItems()
+        for p in presets {
+            let hasK = !(draftKeys[p.slot] ?? "").isEmpty
+            let st = testStates[p.slot] ?? .unknown
+            let prefix: String
+            switch st {
+            case .connected where hasK: prefix = "✓ "
+            case .failed where hasK: prefix = "✗ "
+            default: prefix = hasK ? "• " : ""
+            }
+            presetPopup.addItem(withTitle: prefix + p.name)
+        }
+        if prevSel >= 0 && prevSel < presets.count {
+            presetPopup.selectItem(at: prevSel)
+        }
+    }
 
-        guard !base.isEmpty, !key.isEmpty else {
-            statusLbl.stringValue = "Enter both Base URL and API Key first."
-            statusLbl.textColor = .systemOrange
-            return
+    private func refreshVaultIndicators() {
+        rebuildPresetTitles()
+        for pill in providerPills {
+            let hasK = !(draftKeys[pill.slot] ?? "").isEmpty
+            let st = hasK ? (testStates[pill.slot] ?? .unknown) : .unknown
+            pill.isSelectedSlot = (pill.slot == activeSlot)
+            pill.hasKey = hasK
+            pill.testState = st
+            let pName = providerDisplayName(pill.slot)
+            switch st {
+            case .connected where hasK:
+                let vm = verifiedModels[pill.slot] ?? ""
+                pill.toolTip = vm.isEmpty ? "\(pName): Key saved & verified ✓" : "\(pName): Verified ✓ (\(vm))"
+            case .failed(let msg) where hasK:
+                pill.toolTip = "\(pName): Test failed — \(msg)"
+            default:
+                pill.toolTip = hasK ? "\(pName): Key saved (click Test to verify)" : "\(pName): No key saved yet"
+            }
         }
 
-        statusLbl.stringValue = "Testing connection…"
-        statusLbl.textColor = .secondaryLabelColor
+        let pName = providerDisplayName(activeSlot)
+        let curKey = (draftKeys[activeSlot] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if curKey.isEmpty {
+            keyBadgeLbl.stringValue = "No key saved for \(pName) yet"
+            keyBadgeLbl.textColor = INK_TERTIARY
+        } else {
+            let masked = maskAPIKey(curKey)
+            switch testStates[activeSlot] ?? .unknown {
+            case .connected:
+                keyBadgeLbl.stringValue = "\(pName) key (\(masked)) · Verified ✓"
+                keyBadgeLbl.textColor = ACCENT_TEAL
+            case .failed(let err):
+                keyBadgeLbl.stringValue = "\(pName) key (\(masked)) · Failed: \(err)"
+                keyBadgeLbl.textColor = .systemRed
+            case .testing:
+                keyBadgeLbl.stringValue = "\(pName) key (\(masked)) · Testing…"
+                keyBadgeLbl.textColor = ACCENT_GOLD
+            case .unknown:
+                keyBadgeLbl.stringValue = "\(pName) key (\(masked)) · Saved — click Test to verify"
+                keyBadgeLbl.textColor = ACCENT_GOLD
+            }
+        }
 
+        let savedNames = providerSlots
+            .filter { !(draftKeys[$0.slot] ?? "").isEmpty }
+            .map { s -> String in
+                if case .connected = (testStates[s.slot] ?? .unknown) { return "\(s.label) ✓" }
+                return "\(s.label) •"
+            }
+        if statusLbl.stringValue.hasPrefix("Keys stored") || statusLbl.stringValue.hasPrefix("Saved vault") {
+            if savedNames.isEmpty {
+                statusLbl.stringValue = "Keys stored locally in ~/Siphon/.api_keys.json (chmod 600)"
+                statusLbl.textColor = INK_SECONDARY
+            } else {
+                statusLbl.stringValue = "Saved vault (\(savedNames.count)): \(savedNames.joined(separator: "  ·  "))"
+                statusLbl.textColor = INK_SECONDARY
+            }
+        }
+    }
+
+    private func parseAPIErrorMessage(from data: Data?) -> String {
+        guard let data = data, !data.isEmpty else { return "" }
+        if let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            if let errDict = json["error"] as? [String: Any], let msg = errDict["message"] as? String, !msg.isEmpty {
+                return msg
+            }
+            if let msg = json["message"] as? String, !msg.isEmpty { return msg }
+            if let errStr = json["error"] as? String, !errStr.isEmpty { return errStr }
+        }
+        return ""
+    }
+
+    private func runProviderProbe(
+        slot: String,
+        provider: String,
+        base: String,
+        model: String,
+        key: String,
+        completion: @escaping (Bool, Int, String) -> Void
+    ) {
+        let cleanBase = base.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let testURLStr: String
         if provider == "gemini" {
             let m = model.isEmpty ? "gemini-2.5-flash" : model
-            testURLStr = "\(base)/v1beta/models/\(m)"
+            testURLStr = "\(cleanBase)/v1beta/models/\(m)"
         } else {
-            let cleanBase = base
+            let stripped = cleanBase
                 .replacingOccurrences(of: "/audio/transcriptions", with: "")
                 .replacingOccurrences(of: "/chat/completions", with: "")
-            testURLStr = "\(cleanBase)/models"
+            testURLStr = "\(stripped)/models"
         }
 
         guard let url = URL(string: testURLStr) else {
-            statusLbl.stringValue = "Invalid Base URL."
-            statusLbl.textColor = .systemRed
+            completion(false, 0, "Invalid Base URL")
             return
         }
 
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
-        req.timeoutInterval = 10
+        req.timeoutInterval = 12
         if provider == "gemini" {
             req.setValue(key, forHTTPHeaderField: "x-goog-api-key")
         } else {
             req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         }
 
-        URLSession.shared.dataTask(with: req) { [weak self] _, resp, err in
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                if let err = err {
-                    self.statusLbl.stringValue = "Connection error: \(err.localizedDescription)"
-                    self.statusLbl.textColor = .systemRed
-                    return
-                }
-                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                if code >= 200 && code < 300 {
-                    self.statusLbl.stringValue = "Connected (HTTP \(code)) — ready to transcribe!"
-                    self.statusLbl.textColor = ACCENT_TEAL
-                } else if code == 401 || code == 403 {
-                    self.statusLbl.stringValue = "Auth failed (HTTP \(code)) — check your API key."
-                    self.statusLbl.textColor = .systemRed
-                } else {
-                    self.statusLbl.stringValue = "Endpoint reachable (HTTP \(code)). Save to test transcription."
-                    self.statusLbl.textColor = ACCENT_GOLD
-                }
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, err in
+            if let err = err {
+                completion(false, 0, err.localizedDescription)
+                return
+            }
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if code >= 200 && code < 300 {
+                completion(true, code, "OK")
+            } else {
+                let apiMsg = self?.parseAPIErrorMessage(from: data) ?? ""
+                let summary = apiMsg.isEmpty ? "HTTP \(code)" : "HTTP \(code): \(apiMsg)"
+                completion(false, code, summary)
             }
         }.resume()
+    }
+
+    @objc private func handleTest() {
+        commitCurrentKeyDraft()
+        let provider = selectedProviderString()
+        let base = baseUrlField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = modelField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = apiKeyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let slot = providerVaultSlot(provider: provider, baseUrl: base)
+        activeSlot = slot
+        let pName = providerDisplayName(slot)
+
+        guard !base.isEmpty, !key.isEmpty else {
+            statusLbl.stringValue = "Enter both Base URL and \(pName) API Key first."
+            statusLbl.textColor = .systemOrange
+            return
+        }
+
+        testStates[slot] = .testing
+        statusLbl.stringValue = "Testing \(pName) (\(model))…"
+        statusLbl.textColor = INK_SECONDARY
+        refreshVaultIndicators()
+
+        runProviderProbe(slot: slot, provider: provider, base: base, model: model, key: key) { [weak self] ok, code, detail in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if ok {
+                    self.testStates[slot] = .connected
+                    self.verifiedModels[slot] = model
+                    self.statusLbl.stringValue = "✓ \(pName) (\(model)) connected — HTTP \(code)!"
+                    self.statusLbl.textColor = ACCENT_TEAL
+                } else {
+                    self.testStates[slot] = .failed(detail)
+                    self.verifiedModels.removeValue(forKey: slot)
+                    self.statusLbl.stringValue = "✗ \(pName) failed — \(detail)"
+                    self.statusLbl.textColor = .systemRed
+                }
+                self.refreshVaultIndicators()
+            }
+        }
+    }
+
+    @objc private func handleTestAll() {
+        commitCurrentKeyDraft()
+        let toTest = providerSlots.filter { !(draftKeys[$0.slot] ?? "").isEmpty }
+        guard !toTest.isEmpty else {
+            statusLbl.stringValue = "No saved provider keys to test yet."
+            statusLbl.textColor = .systemOrange
+            return
+        }
+
+        for item in toTest {
+            testStates[item.slot] = .testing
+        }
+        statusLbl.stringValue = "Testing \(toTest.count) saved provider\(toTest.count == 1 ? "" : "s")…"
+        statusLbl.textColor = INK_SECONDARY
+        refreshVaultIndicators()
+
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var results: [(String, Bool)] = []
+
+        for item in toTest {
+            guard let key = draftKeys[item.slot], !key.isEmpty else { continue }
+            let p = presets[item.defaultPresetIdx]
+            let useProvider = (item.slot == activeSlot) ? selectedProviderString() : p.provider
+            let useBase = (item.slot == activeSlot && !baseUrlField.stringValue.isEmpty) ? baseUrlField.stringValue : p.baseUrl
+            let useModel = (item.slot == activeSlot && !modelField.stringValue.isEmpty) ? modelField.stringValue : p.model
+            guard !useBase.isEmpty else { continue }
+
+            group.enter()
+            runProviderProbe(slot: item.slot, provider: useProvider, base: useBase, model: useModel, key: key) { [weak self] ok, _, detail in
+                lock.lock()
+                results.append((item.label, ok))
+                lock.unlock()
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    if ok {
+                        self.testStates[item.slot] = .connected
+                        self.verifiedModels[item.slot] = useModel
+                    } else {
+                        self.testStates[item.slot] = .failed(detail)
+                        self.verifiedModels.removeValue(forKey: item.slot)
+                    }
+                    self.refreshVaultIndicators()
+                }
+                group.leave()
+            }
+        }
+
+        group.notify(queue: .main) { [weak self] in
+            guard let self = self else { return }
+            let passed = results.filter { $0.1 }.count
+            let summary = results.map { "\($0.0) \($0.1 ? "✓" : "✗")" }.joined(separator: " · ")
+            self.statusLbl.stringValue = "Verified \(passed)/\(results.count): \(summary)"
+            self.statusLbl.textColor = (passed == results.count) ? ACCENT_TEAL : .systemOrange
+            self.refreshVaultIndicators()
+        }
     }
 
     @objc private func handleCancel() {
@@ -1770,12 +2213,12 @@ class APIConfigPanel: NSObject, NSWindowDelegate {
     }
 
     @objc private func handleSave() {
+        commitCurrentKeyDraft()
         let provider = selectedProviderString()
         let base = baseUrlField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let model = modelField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let key = apiKeyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let lang = langField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        onSave?(provider, base, model, key, lang.isEmpty ? "auto" : lang)
+        onSave?(provider, base, model, draftKeys, verifiedModels, lang.isEmpty ? "auto" : lang)
         panel.orderOut(nil)
     }
 }
@@ -3650,29 +4093,36 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func handleModel06() { setModel("0.6b") }
     @objc func handleModelAPI() {
         setModel("api")
-        if loadAPIKey().isEmpty {
+        if loadAPIKey(forProvider: settings.api_provider, baseUrl: settings.api_base_url).isEmpty {
             handleOpenAPIConfig()
         }
     }
 
     @objc func handleOpenAPIConfig() {
-        let sheet = APIConfigPanel(settings: settings, currentKey: loadAPIKey())
-        sheet.onSave = { [weak self] provider, baseUrl, model, key, lang in
+        let existingKeys = loadAllAPIKeys(fallbackProvider: settings.api_provider, fallbackBaseUrl: settings.api_base_url)
+        let sheet = APIConfigPanel(settings: settings, savedKeys: existingKeys)
+        sheet.onSave = { [weak self] provider, baseUrl, model, allKeys, verified, lang in
             guard let self = self else { return }
             self.settings.api_provider = provider
             if !baseUrl.isEmpty { self.settings.api_base_url = baseUrl }
             if !model.isEmpty { self.settings.api_model = model }
             self.settings.api_language = lang
-            saveAPIKey(key)
-            if !key.isEmpty {
+            self.settings.verified_providers = verified
+            saveAllAPIKeys(allKeys)
+            let activeSlot = providerVaultSlot(provider: self.settings.api_provider, baseUrl: self.settings.api_base_url)
+            if !(allKeys[activeSlot] ?? "").isEmpty {
                 self.settings.model = "api"
             }
             self.saveSettings()
             self.refreshUI()
+            let savedCount = allKeys.count
+            let pName = providerDisplayName(activeSlot)
             notify(
-                title: "Siphon · External API Saved",
-                subtitle: "\(self.settings.api_model)",
-                body: key.isEmpty ? "API key cleared." : "Key stored securely (chmod 600)."
+                title: "Siphon · Cloud API Vault Saved",
+                subtitle: "Active: \(pName) (\(self.settings.api_model))",
+                body: savedCount == 0
+                    ? "All API keys cleared."
+                    : "\(savedCount) provider key\(savedCount == 1 ? "" : "s") stored securely (chmod 600)."
             )
         }
         apiConfigPanel = sheet
@@ -4161,9 +4611,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // MARK: External Cloud ASR Engine (OpenAI-Compatible & Google Gemini)
 
     func transcribeWithExternalAPI(_ mediaURL: URL, outputDir: URL? = nil) {
-        let apiKey = loadAPIKey()
+        let apiKey = loadAPIKey(forProvider: settings.api_provider, baseUrl: settings.api_base_url)
         guard !apiKey.isEmpty else {
-            notify(title: "Siphon · API Key Missing", subtitle: "Configure External API", body: "Click the gear icon next to API to add your key.")
+            let pName = providerDisplayName(providerVaultSlot(provider: settings.api_provider, baseUrl: settings.api_base_url))
+            notify(title: "Siphon · API Key Missing", subtitle: "Add \(pName) Key", body: "Click Cloud ⚙ to add your \(pName) API key.")
             DispatchQueue.main.async { [weak self] in self?.handleOpenAPIConfig() }
             return
         }
