@@ -63,6 +63,7 @@ PLIST
 
 plutil -lint "$APP/Contents/Info.plist"
 cp "$SCRIPT_DIR/assets/SiphonIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+cp "$SCRIPT_DIR/assets/providers/"*.png "$APP/Contents/Resources/"
 cp "$SCRIPT_DIR/config/siphon_feed_hook.js" "$APP/Contents/Resources/siphon_feed_hook.js"
 cp "$SCRIPT_DIR/scripts/fetch_link.py" "$APP/Contents/Resources/fetch_link.py"
 chmod +x "$APP/Contents/Resources/fetch_link.py"

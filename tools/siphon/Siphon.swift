@@ -211,11 +211,12 @@ struct AppSettings: Codable {
 /// Maps a Cloud ASR format + Base URL to a stable per-provider key vault slot.
 func providerVaultSlot(provider: String, baseUrl: String) -> String {
     let low = baseUrl.lowercased()
+    if low.contains("openrouter.ai") { return "openrouter" }
     if provider == "gemini" || low.contains("generativelanguage.googleapis.com") { return "gemini" }
     if low.contains("api.groq.com") { return "groq" }
     if low.contains("api.openai.com") { return "openai" }
     if low.contains("dashscope.aliyuncs.com") { return "dashscope" }
-    if low.contains("siliconflow.cn") { return "siliconflow" }
+    if low.contains("siliconflow.cn") || low.contains("siliconflow.com") { return "siliconflow" }
     return "custom"
 }
 
@@ -224,10 +225,32 @@ func providerDisplayName(_ slot: String) -> String {
     case "gemini": return "Gemini"
     case "groq": return "Groq"
     case "openai": return "OpenAI"
+    case "openrouter": return "OpenRouter"
     case "dashscope": return "DashScope"
     case "siliconflow": return "SiliconFlow"
     default: return "Custom"
     }
+}
+
+/// Loads the bundled official provider brand icon (template-tinted for monochrome logos so they adapt to Dark/Light mode).
+func providerBrandIcon(forSlot slot: String, size: CGFloat = 14) -> NSImage? {
+    let resourceMap: [String: (name: String, isTemplate: Bool)] = [
+        "gemini":      ("provider_gemini", false),
+        "groq":        ("provider_groq", true),
+        "openai":      ("provider_openai", true),
+        "openrouter":  ("provider_openrouter", true),
+        "dashscope":   ("provider_dashscope", false),
+        "siliconflow": ("provider_siliconflow", false),
+    ]
+    if let entry = resourceMap[slot],
+       let url = Bundle.main.url(forResource: entry.name, withExtension: "png"),
+       let raw = NSImage(contentsOf: url) {
+        let img = raw.copy() as! NSImage
+        img.size = NSSize(width: size, height: size)
+        img.isTemplate = entry.isTemplate
+        return img
+    }
+    return sfImage("server.rack", pointSize: size - 1, weight: .medium)
 }
 
 func maskAPIKey(_ key: String) -> String {
@@ -248,7 +271,9 @@ func loadAllAPIKeys(fallbackProvider: String = "", fallbackBaseUrl: String = "")
         let trimmed = legacy.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
             let inferredSlot: String
-            if trimmed.hasPrefix("gsk_") {
+            if trimmed.hasPrefix("sk-or-") {
+                inferredSlot = "openrouter"
+            } else if trimmed.hasPrefix("gsk_") {
                 inferredSlot = "groq"
             } else if trimmed.hasPrefix("AIza") {
                 inferredSlot = "gemini"
@@ -1605,12 +1630,14 @@ enum ProviderTestState {
 class ProviderVaultPill: NSControl {
     let slot: String
     private let titleText: String
+    private let iconView = NSImageView()
+    private let titleLabel = NSTextField(labelWithString: "")
     private var isHovered = false
     private var trackingArea: NSTrackingArea?
 
-    var isSelectedSlot: Bool = false { didSet { needsDisplay = true } }
-    var hasKey: Bool = false { didSet { needsDisplay = true } }
-    var testState: ProviderTestState = .unknown { didSet { needsDisplay = true } }
+    var isSelectedSlot: Bool = false { didSet { needsDisplay = true; updateTypography() } }
+    var hasKey: Bool = false { didSet { needsDisplay = true; updateTypography() } }
+    var testState: ProviderTestState = .unknown { didSet { needsDisplay = true; updateTypography() } }
     var onClick: (() -> Void)?
 
     init(frame: NSRect, slot: String, title: String) {
@@ -1618,10 +1645,30 @@ class ProviderVaultPill: NSControl {
         self.titleText = title
         super.init(frame: frame)
         wantsLayer = true
-        layer?.cornerRadius = 8
+        layer?.cornerRadius = 9
+
+        let iconSize: CGFloat = 14
+        iconView.frame = NSRect(x: 9, y: (frame.height - iconSize) / 2, width: iconSize, height: iconSize)
+        iconView.image = providerBrandIcon(forSlot: slot, size: iconSize)
+        iconView.imageScaling = .scaleProportionallyDown
+        addSubview(iconView)
+
+        titleLabel.stringValue = title
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.frame = NSRect(x: 27, y: (frame.height - 14) / 2, width: frame.width - 38, height: 14)
+        addSubview(titleLabel)
+
+        updateTypography()
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    private func updateTypography() {
+        let active = isSelectedSlot || hasKey
+        titleLabel.font = NSFont.systemFont(ofSize: 11, weight: active ? .semibold : .medium)
+        titleLabel.textColor = active ? INK_PRIMARY : INK_SECONDARY
+        iconView.contentTintColor = active ? INK_PRIMARY : INK_SECONDARY
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -1637,40 +1684,30 @@ class ProviderVaultPill: NSControl {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.75, dy: 0.75), xRadius: 8, yRadius: 8)
-        let badgeColor: NSColor?
-        let prefix: String
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.75, dy: 0.75), xRadius: 9, yRadius: 9)
+        let dotColor: NSColor?
         switch testState {
         case .connected:
-            badgeColor = ACCENT_TEAL
-            prefix = "✓ "
+            dotColor = ACCENT_TEAL
         case .failed:
-            badgeColor = .systemRed
-            prefix = "✗ "
+            dotColor = .systemRed
         case .testing:
-            badgeColor = ACCENT_GOLD
-            prefix = "… "
+            dotColor = ACCENT_GOLD
         case .unknown:
-            if hasKey {
-                badgeColor = ACCENT_GOLD
-                prefix = "• "
-            } else {
-                badgeColor = nil
-                prefix = ""
-            }
+            dotColor = hasKey ? ACCENT_GOLD : nil
         }
 
         if isSelectedSlot {
-            (badgeColor ?? ACCENT_TEAL).withAlphaComponent(0.22).setFill()
+            (dotColor ?? ACCENT_TEAL).withAlphaComponent(0.20).setFill()
             path.fill()
-            (badgeColor ?? ACCENT_TEAL).withAlphaComponent(0.85).setStroke()
+            (dotColor ?? ACCENT_TEAL).withAlphaComponent(0.85).setStroke()
             path.lineWidth = 1.5
             path.stroke()
         } else {
             (isHovered ? SURFACE_HOVER : SURFACE_FILL).setFill()
             path.fill()
-            if let bc = badgeColor {
-                bc.withAlphaComponent(0.45).setStroke()
+            if let dc = dotColor {
+                dc.withAlphaComponent(0.42).setStroke()
             } else {
                 SURFACE_OUTER_HAIRLINE.setStroke()
             }
@@ -1678,19 +1715,13 @@ class ProviderVaultPill: NSControl {
             path.stroke()
         }
 
-        let attrStr = NSMutableAttributedString()
-        if !prefix.isEmpty, let bc = badgeColor {
-            attrStr.append(NSAttributedString(string: prefix, attributes: [
-                .font: NSFont.systemFont(ofSize: 10.5, weight: .bold),
-                .foregroundColor: bc
-            ]))
+        // Crisp status dot on the right edge (teal = verified, amber = saved/untested, red = failed)
+        if let dc = dotColor {
+            let r: CGFloat = 3.2
+            let dotRect = NSRect(x: bounds.width - 11.5, y: bounds.midY - r, width: r * 2, height: r * 2)
+            dc.setFill()
+            NSBezierPath(ovalIn: dotRect).fill()
         }
-        attrStr.append(NSAttributedString(string: titleText, attributes: [
-            .font: NSFont.systemFont(ofSize: 10.5, weight: (isSelectedSlot || hasKey) ? .semibold : .medium),
-            .foregroundColor: (isSelectedSlot || hasKey) ? INK_PRIMARY : INK_SECONDARY
-        ]))
-        let sz = attrStr.size()
-        attrStr.draw(at: NSPoint(x: bounds.midX - sz.width / 2, y: bounds.midY - sz.height / 2))
     }
 }
 
@@ -1718,9 +1749,10 @@ class APIConfigPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         ("gemini", "Gemini", 0),
         ("groq", "Groq", 2),
         ("openai", "OpenAI", 4),
-        ("dashscope", "DashScope", 6),
-        ("siliconflow", "SiliconFlow", 7),
-        ("custom", "Custom", 9),
+        ("openrouter", "OpenRouter", 6),
+        ("dashscope", "DashScope", 10),
+        ("siliconflow", "SiliconFlow", 11),
+        ("custom", "Custom", 13),
     ]
 
     private let presets: [(name: String, slot: String, provider: String, baseUrl: String, model: String)] = [
@@ -1730,6 +1762,10 @@ class APIConfigPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         ("Groq Whisper v3 (Free Tier · High Multilingual)", "groq", "openai", "https://api.groq.com/openai/v1", "whisper-large-v3"),
         ("OpenAI gpt-4o-transcribe (Best OpenAI Context)", "openai", "openai", "https://api.openai.com/v1", "gpt-4o-transcribe"),
         ("OpenAI gpt-4o-mini-transcribe (Fast & Low Cost)", "openai", "openai", "https://api.openai.com/v1", "gpt-4o-mini-transcribe"),
+        ("OpenRouter · Mistral Voxtral Small 24B (Open-Source · SOTA)", "openrouter", "chat_audio", "https://openrouter.ai/api/v1", "mistralai/voxtral-small-24b-2507"),
+        ("OpenRouter · Qwen3.8 Omni Flash (Best Open CN+EN Context)", "openrouter", "chat_audio", "https://openrouter.ai/api/v1", "qwen/qwen3.8-omni-flash"),
+        ("OpenRouter · OpenAI GPT Audio (No OpenAI Key Needed)", "openrouter", "chat_audio", "https://openrouter.ai/api/v1", "openai/gpt-audio"),
+        ("OpenRouter · NVIDIA Nemotron 3 Omni (Free · Open-Weights)", "openrouter", "chat_audio", "https://openrouter.ai/api/v1", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"),
         ("Alibaba DashScope Qwen3-ASR-Flash (CN + EN)", "dashscope", "chat_audio", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen3-asr-flash"),
         ("SiliconFlow SenseVoiceSmall (CN + EN Fast)", "siliconflow", "openai", "https://api.siliconflow.cn/v1", "FunAudioLLM/SenseVoiceSmall"),
         ("SiliconFlow TeleSpeechASR (Chinese)", "siliconflow", "openai", "https://api.siliconflow.cn/v1", "TeleAI/TeleSpeechASR"),
@@ -1741,8 +1777,8 @@ class APIConfigPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         self.verifiedModels = settings.verified_providers
         self.activeSlot = providerVaultSlot(provider: settings.api_provider, baseUrl: settings.api_base_url)
 
-        let w: CGFloat = 486
-        let h: CGFloat = 414
+        let w: CGFloat = 500
+        let h: CGFloat = 450
         panel = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: w, height: h),
             styleMask: [.titled, .closable, .fullSizeContentView],
@@ -1766,7 +1802,7 @@ class APIConfigPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         titleLbl.frame = NSRect(x: 20, y: h - 50, width: w - 40, height: 20)
         vib.addSubview(titleLbl)
 
-        let subLbl = NSTextField(labelWithString: "Save keys independently per provider (✓ verified · • saved · stored chmod 600).")
+        let subLbl = NSTextField(labelWithString: "Independent keys per provider (teal dot = verified · amber = saved · chmod 600).")
         subLbl.font = NSFont.systemFont(ofSize: 11, weight: .regular)
         subLbl.textColor = INK_SECONDARY
         subLbl.frame = NSRect(x: 20, y: h - 68, width: w - 40, height: 15)
@@ -1783,31 +1819,31 @@ class APIConfigPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         let fieldX: CGFloat = 112
         let fieldW: CGFloat = w - fieldX - 20
 
-        presetPopup = NSPopUpButton(frame: NSRect(x: fieldX, y: h - 142, width: fieldW, height: 24), pullsDown: false)
+        presetPopup = NSPopUpButton(frame: NSRect(x: fieldX, y: h - 178, width: fieldW, height: 26), pullsDown: false)
         providerSeg = NSSegmentedControl(labels: ["Audio API", "Gemini", "Chat Audio"], trackingMode: .selectOne, target: nil, action: nil)
-        providerSeg.frame = NSRect(x: fieldX, y: h - 176, width: fieldW, height: 24)
+        providerSeg.frame = NSRect(x: fieldX, y: h - 212, width: fieldW, height: 24)
         providerSeg.setWidth((fieldW - 6) / 3, forSegment: 0)
         providerSeg.setWidth((fieldW - 6) / 3, forSegment: 1)
         providerSeg.setWidth((fieldW - 6) / 3, forSegment: 2)
 
-        baseUrlField = NSTextField(frame: NSRect(x: fieldX, y: h - 210, width: fieldW, height: 22))
+        baseUrlField = NSTextField(frame: NSRect(x: fieldX, y: h - 246, width: fieldW, height: 22))
         baseUrlField.placeholderString = "https://api.groq.com/openai/v1"
         baseUrlField.stringValue = settings.api_base_url
 
-        modelField = NSTextField(frame: NSRect(x: fieldX, y: h - 242, width: fieldW, height: 22))
+        modelField = NSTextField(frame: NSRect(x: fieldX, y: h - 278, width: fieldW, height: 22))
         modelField.placeholderString = "whisper-large-v3-turbo or gemini-2.5-flash"
         modelField.stringValue = settings.api_model
 
-        apiKeyField = NSSecureTextField(frame: NSRect(x: fieldX, y: h - 274, width: fieldW, height: 22))
+        apiKeyField = NSSecureTextField(frame: NSRect(x: fieldX, y: h - 310, width: fieldW, height: 22))
         apiKeyField.placeholderString = "Paste API key for this provider (⌘V works)"
         apiKeyField.stringValue = savedKeys[activeSlot] ?? ""
 
         keyBadgeLbl = NSTextField(labelWithString: "")
         keyBadgeLbl.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
         keyBadgeLbl.lineBreakMode = .byTruncatingTail
-        keyBadgeLbl.frame = NSRect(x: fieldX, y: h - 294, width: fieldW, height: 14)
+        keyBadgeLbl.frame = NSRect(x: fieldX, y: h - 330, width: fieldW, height: 14)
 
-        langField = NSTextField(frame: NSRect(x: fieldX, y: h - 324, width: fieldW, height: 22))
+        langField = NSTextField(frame: NSRect(x: fieldX, y: h - 360, width: fieldW, height: 22))
         langField.placeholderString = "auto (recommended for EN + ZH + all languages)"
         langField.stringValue = settings.api_language.isEmpty ? "auto" : settings.api_language
 
@@ -1822,19 +1858,27 @@ class APIConfigPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         panel.delegate = self
         apiKeyField.delegate = self
 
-        // Seed verified status from settings for providers that still have keys saved
         for (slot, _) in verifiedModels where !(draftKeys[slot] ?? "").isEmpty {
             testStates[slot] = .connected
         }
 
-        // Provider Quick-Switch Vault Strip (6 pills showing saved/verified state at a glance)
-        let stripY = h - 106
-        let stripW = w - 40
-        let pillGap: CGFloat = 5
-        let pillW = (stripW - pillGap * CGFloat(providerSlots.count - 1)) / CGFloat(providerSlots.count)
+        // Provider Quick-Switch Vault Grid (2 crisp rows: 4 pills + 3 pills with official brand icons + corner status dot)
+        let gridW = w - 40
+        let cols = 4
+        let hGap: CGFloat = 6
+        let vGap: CGFloat = 6
+        let pillH: CGFloat = 28
+        let pillW = (gridW - hGap * CGFloat(cols - 1)) / CGFloat(cols)
+        let row1Y = h - 106
+        let row2Y = row1Y - pillH - vGap
+
         for (i, item) in providerSlots.enumerated() {
+            let row = i / cols
+            let col = i % cols
+            let y = (row == 0) ? row1Y : row2Y
+            let x = 20 + CGFloat(col) * (pillW + hGap)
             let pill = ProviderVaultPill(
-                frame: NSRect(x: 20 + CGFloat(i) * (pillW + pillGap), y: stripY, width: pillW, height: 26),
+                frame: NSRect(x: x, y: y, width: pillW, height: pillH),
                 slot: item.slot,
                 title: item.label
             )
@@ -1845,7 +1889,7 @@ class APIConfigPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             providerPills.append(pill)
         }
 
-        rebuildPresetTitles()
+        rebuildPresetMenu()
         if let matchIdx = presets.firstIndex(where: { $0.provider == settings.api_provider && $0.baseUrl == settings.api_base_url && $0.model == settings.api_model }) {
             presetPopup.selectItem(at: matchIdx)
         } else if let slotIdx = presets.firstIndex(where: { $0.slot == activeSlot }) {
@@ -1857,18 +1901,18 @@ class APIConfigPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         presetPopup.action = #selector(handlePresetChange)
         providerSeg.selectedSegment = settings.api_provider == "gemini" ? 1 : (settings.api_provider == "chat_audio" ? 2 : 0)
 
-        addRowLabel("Preset", y: h - 142)
+        addRowLabel("Preset", y: h - 178)
         vib.addSubview(presetPopup)
-        addRowLabel("Format", y: h - 176)
+        addRowLabel("Format", y: h - 212)
         vib.addSubview(providerSeg)
-        addRowLabel("Base URL", y: h - 210)
+        addRowLabel("Base URL", y: h - 246)
         vib.addSubview(baseUrlField)
-        addRowLabel("Model", y: h - 242)
+        addRowLabel("Model", y: h - 278)
         vib.addSubview(modelField)
-        addRowLabel("API Key", y: h - 274)
+        addRowLabel("API Key", y: h - 310)
         vib.addSubview(apiKeyField)
         vib.addSubview(keyBadgeLbl)
-        addRowLabel("Language", y: h - 324)
+        addRowLabel("Language", y: h - 360)
         vib.addSubview(langField)
         vib.addSubview(statusLbl)
 
@@ -1969,19 +2013,14 @@ class APIConfigPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         refreshVaultIndicators()
     }
 
-    private func rebuildPresetTitles() {
+    private func rebuildPresetMenu() {
         let prevSel = presetPopup.indexOfSelectedItem
         presetPopup.removeAllItems()
         for p in presets {
-            let hasK = !(draftKeys[p.slot] ?? "").isEmpty
-            let st = testStates[p.slot] ?? .unknown
-            let prefix: String
-            switch st {
-            case .connected where hasK: prefix = "✓ "
-            case .failed where hasK: prefix = "✗ "
-            default: prefix = hasK ? "• " : ""
+            presetPopup.addItem(withTitle: p.name)
+            if let item = presetPopup.lastItem {
+                item.image = providerBrandIcon(forSlot: p.slot, size: 15)
             }
-            presetPopup.addItem(withTitle: prefix + p.name)
         }
         if prevSel >= 0 && prevSel < presets.count {
             presetPopup.selectItem(at: prevSel)
@@ -1989,7 +2028,6 @@ class APIConfigPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     }
 
     private func refreshVaultIndicators() {
-        rebuildPresetTitles()
         for pill in providerPills {
             let hasK = !(draftKeys[pill.slot] ?? "").isEmpty
             let st = hasK ? (testStates[pill.slot] ?? .unknown) : .unknown
@@ -4966,9 +5004,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         let b64 = audioData.base64EncodedString()
-        let dataURI = "data:audio/mpeg;base64,\(b64)"
-        let langHint = (!lang.isEmpty && lang.lowercased() != "auto") ? " Language: \(lang)." : ""
-        let promptText = "Transcribe this audio accurately in its original spoken language with natural punctuation.\(langHint) Output ONLY the transcript text."
+        let lowBase = baseUrl.lowercased()
+        let isDashScope = lowBase.contains("dashscope")
+        let audioPayloadData = isDashScope ? "data:audio/mpeg;base64,\(b64)" : b64
+        let langHint = (!lang.isEmpty && lang.lowercased() != "auto") ? " Primary language: \(lang)." : " Auto-detect the spoken language (Chinese, English, mixed CN+EN, or any other language)."
+        let promptText = "Transcribe this audio with maximum accuracy in its original spoken language. Use full contextual understanding to spell technical terms, brand names, proper nouns, and mixed-language phrases correctly, with natural punctuation.\(langHint) Output ONLY the transcript text with no commentary."
 
         var bodyObj: [String: Any] = [
             "model": model,
@@ -4979,7 +5019,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                         [
                             "type": "input_audio",
                             "input_audio": [
-                                "data": dataURI,
+                                "data": audioPayloadData,
                                 "format": "mp3"
                             ]
                         ],
@@ -5004,6 +5044,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         req.timeoutInterval = 300
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        if lowBase.contains("openrouter.ai") {
+            req.setValue("https://github.com/lukez42/toolbox", forHTTPHeaderField: "HTTP-Referer")
+            req.setValue("Siphon", forHTTPHeaderField: "X-Title")
+        }
         req.httpBody = reqBody
 
         let sem = DispatchSemaphore(value: 0)
