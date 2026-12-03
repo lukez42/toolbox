@@ -31,6 +31,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import urllib.parse
@@ -1315,8 +1316,8 @@ def fetch_ytdlp(
         cmd += ["-f", fmt, "-x", "--audio-format", "m4a"]
     else:
         h_cap = quality_cap_filter(quality)
-        # Prioritize exact resolution first, then HDR10/HLG, then highest FPS (60/120fps), then native MP4+M4A
-        cmd += ["-S", "res,hdr:12,fps,ext:mp4:m4a"]
+        # Prioritize exact resolution -> HDR10/HLG -> highest FPS -> QuickTime-native H.265/H.264 on SDR -> MP4+M4A
+        cmd += ["-S", "res,hdr:12,fps,vcodec:h265,ext:mp4:m4a"]
         if use_lang_filter:
             fmt = (
                 f"bv*{h_cap}+ba[language^={lang_code}][ext=m4a]/"
@@ -1346,6 +1347,20 @@ def fetch_ytdlp(
     stream_idx = 0
     is_two_stream = (effective_mode == "video")
     last_emitted_pct = -1
+
+    proc: subprocess.Popen | None = None
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+
+    def _on_sigterm(_signum, _frame):
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        sys.exit(143)
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
 
     try:
         proc = subprocess.Popen(
@@ -1501,6 +1516,12 @@ def fetch_ytdlp(
             "post_md_path": str(md_path),
         }
     finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
         shutil.rmtree(stage_dir, ignore_errors=True)
 
 
@@ -1691,8 +1712,11 @@ def probe_ytdlp(url: str, platform: str, preferred_lang: str = "en") -> dict[str
                     global_max_fps = fps_int
                 if is_hdr:
                     global_is_hdr = True
-                # Rank: HDR > FPS > MP4 container > bitrate/size
-                score = (1 if is_hdr else 0, fps_int, 1 if ext == "mp4" else 0, est_b)
+                # Rank matching `-S "res,hdr:12,fps,vcodec:h265,ext:mp4:m4a"`:
+                # HDR > FPS > QuickTime-native H.265/H.264 on SDR > MP4 container > bitrate/size
+                vc_low = vcodec.lower()
+                is_qt_codec = vc_low.startswith(("hvc1", "hev1", "avc1", "h264", "h265"))
+                score = (1 if is_hdr else 0, fps_int, 1 if is_qt_codec else 0, 1 if ext == "mp4" else 0, est_b)
                 prev = tier_best.get(tier)
                 if prev is None or score > prev["score"]:
                     tier_best[tier] = {

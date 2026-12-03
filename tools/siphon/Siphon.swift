@@ -1240,6 +1240,16 @@ class CompactPillButton: NSControl {
         needsDisplay = true
     }
 
+    func updateAppearance(symbol: String?, title: String, accent: NSColor?) {
+        self.accentColor = accent
+        if let sym = symbol {
+            iconView.image = sfImage(sym, pointSize: 10.5, weight: .semibold)
+            iconView.contentTintColor = accent ?? .secondaryLabelColor
+        }
+        label.stringValue = title
+        needsDisplay = true
+    }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let ta = trackingArea { removeTrackingArea(ta) }
@@ -2436,6 +2446,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
     var saveLinkBtn: CompactPillButton!
     var asrLinkBtn: CompactPillButton!
     var linkStatusLbl: NSTextField!
+    var linkPauseBtn: CompactPillButton!
+    var linkStopBtn: CompactPillButton!
     var linkProgressFill: NSView!
     var linkProgressTrack: NSView!
     var linkResultCard: NSView!
@@ -2443,6 +2455,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
     var linkResultMetaLbl: NSTextField!
     var linkLastFilePath: String?
     var linkBusy = false
+    var activeLinkProcess: Process?
+    var linkDownloadPaused = false
+    var linkDownloadCancelled = false
     var probedLink: ProbedLinkInfo?
     var probeDebounceTimer: Timer?
     var probeProcess: Process?
@@ -2514,6 +2529,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        stopActiveLinkDownload(silent: true)
+        cancelActiveProbe()
         feedServer.stop()
         stopAnimTimer()
         stopWatcher()
@@ -3180,6 +3197,29 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
         linkStatusLbl.frame = NSRect(x: 18, y: actionY - 21, width: w - 36, height: 14)
         linkView.addSubview(linkStatusLbl)
 
+        // Compact inline Pause / Stop pills — hidden when idle, revealed cleanly while downloading
+        linkStopBtn = CompactPillButton(
+            frame: NSRect(x: w - 18 - 46, y: actionY - 23, width: 46, height: 19),
+            symbol: "stop.fill",
+            title: "Stop",
+            tooltip: "Stop active download and discard partial temp files",
+            accent: .systemRed
+        )
+        linkStopBtn.isHidden = true
+        linkStopBtn.onClick = { [weak self] in self?.stopActiveLinkDownload(silent: false) }
+        linkView.addSubview(linkStopBtn)
+
+        linkPauseBtn = CompactPillButton(
+            frame: NSRect(x: w - 18 - 46 - 4 - 58, y: actionY - 23, width: 58, height: 19),
+            symbol: "pause.fill",
+            title: "Pause",
+            tooltip: "Pause or resume active download",
+            accent: ACCENT_GOLD
+        )
+        linkPauseBtn.isHidden = true
+        linkPauseBtn.onClick = { [weak self] in self?.togglePauseActiveLinkDownload() }
+        linkView.addSubview(linkPauseBtn)
+
         linkProgressTrack = NSView(frame: NSRect(x: 18, y: actionY - 28, width: w - 36, height: 4))
         linkProgressTrack.wantsLayer = true
         linkProgressTrack.layer?.cornerRadius = 2
@@ -3206,8 +3246,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
         linkResultTitleLbl.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
         linkResultTitleLbl.textColor = INK_PRIMARY
         linkResultTitleLbl.lineBreakMode = .byTruncatingTail
-        linkResultTitleLbl.frame = NSRect(x: 10, y: 31, width: w - 56, height: 16)
+        linkResultTitleLbl.frame = NSRect(x: 10, y: 31, width: w - 74, height: 16)
         linkResultCard.addSubview(linkResultTitleLbl)
+
+        let dismissResultBtn = NSButton(frame: NSRect(x: linkResultCard.frame.width - 22, y: 31, width: 16, height: 16))
+        dismissResultBtn.bezelStyle = .inline
+        dismissResultBtn.isBordered = false
+        dismissResultBtn.image = sfImage("xmark", pointSize: 9, weight: .semibold)
+        dismissResultBtn.contentTintColor = INK_SECONDARY
+        dismissResultBtn.toolTip = "Dismiss card (keeps downloaded files on disk)"
+        dismissResultBtn.target = self
+        dismissResultBtn.action = #selector(handleDismissLinkResultCard)
+        linkResultCard.addSubview(dismissResultBtn)
 
         linkResultMetaLbl = NSTextField(labelWithString: "")
         linkResultMetaLbl.font = NSFont.systemFont(ofSize: 10, weight: .regular)
@@ -3309,7 +3359,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
         displayProgress = min(0.04, initialGoal)
         let timer = Timer(timeInterval: 1.0 / 18.0, repeats: true) { [weak self] _ in
             guard let self = self else { return }
-            self.animPhase += 0.22
+            self.stateLock.lock()
+            let paused = self.linkDownloadPaused && (self.transcribingName == nil)
+            self.stateLock.unlock()
+            if !paused {
+                self.animPhase += 0.22
+            }
 
             var goal: CGFloat
             if let pStart = self.previewStart, let pEnd = self.previewUntil, pEnd > Date() {
@@ -3383,7 +3438,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
             statusLbl.textColor = ACCENT_TEAL
             mStatus.title = "Transcribing · \(pct)%"
         } else if let tLabel = transferLabel {
-            if let tp = transferProg, tp > 0.0, tLabel == "Downloading" || tLabel == "Merging…" {
+            if let tp = transferProg, tp > 0.0, tLabel == "Downloading" || tLabel == "Paused" || tLabel == "Merging…" {
                 let pct = Int(round(min(100, max(1, tp * 100))))
                 statusLbl.stringValue = "\(tLabel) · \(pct)%"
                 mStatus.title = "\(tLabel) · \(pct)%"
@@ -3391,7 +3446,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
                 statusLbl.stringValue = tLabel
                 mStatus.title = tLabel
             }
-            statusLbl.textColor = ACCENT_TEAL
+            statusLbl.textColor = (tLabel == "Paused") ? ACCENT_GOLD : ACCENT_TEAL
         } else if isPreviewing {
             let styleName = settings.menu_anim_style == "dot" ? "Corner Dot" : "Liquid Fill"
             let pct = Int(round(min(100, max(0, displayProgress * 100))))
@@ -3988,9 +4043,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
         probedLink = nil
         linkTextField.stringValue = ""
         resetLinkDynamicOptions()
-        linkStatusLbl.stringValue = "Paste a link — resolutions & captions auto-detect"
-        linkStatusLbl.textColor = INK_SECONDARY
-        linkProgressTrack.isHidden = true
+        if !linkBusy {
+            linkStatusLbl.stringValue = "Paste a link — resolutions & captions auto-detect"
+            linkStatusLbl.textColor = INK_SECONDARY
+            linkProgressTrack.isHidden = true
+        }
     }
 
     @objc func handleRevealLastLinkFile() {
@@ -4000,6 +4057,121 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
             NSWorkspace.shared.activateFileViewerSelecting([url])
         } else {
             handleOpenOutputRoot()
+        }
+    }
+
+    @objc func handleDismissLinkResultCard() {
+        linkResultCard.isHidden = true
+    }
+
+    private func descendantPids(of rootPid: Int32) -> [Int32] {
+        var result: [Int32] = []
+        var queue: [Int32] = [rootPid]
+        while !queue.isEmpty {
+            let cur = queue.removeFirst()
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+            p.arguments = ["-P", "\(cur)"]
+            let pipe = Pipe()
+            p.standardOutput = pipe
+            p.standardError = FileHandle.nullDevice
+            if (try? p.run()) != nil {
+                p.waitUntilExit()
+                let txt = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                for tok in txt.split(whereSeparator: { $0.isWhitespace || $0.isNewline }) {
+                    if let child = Int32(tok), child > 1, !result.contains(child) {
+                        result.append(child)
+                        queue.append(child)
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    private func signalProcessTree(rootPid: Int32, sig: Int32) {
+        guard rootPid > 1 else { return }
+        let children = descendantPids(of: rootPid)
+        for pid in children.reversed() {
+            Darwin.kill(pid, sig)
+        }
+        Darwin.kill(rootPid, sig)
+    }
+
+    func setLinkDownloadControlsVisible(active: Bool, paused: Bool) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.linkPauseBtn != nil, self.linkStopBtn != nil else { return }
+            self.linkPauseBtn.isHidden = !active
+            self.linkStopBtn.isHidden = !active
+            let fullW = self.linkView.frame.width - 36
+            var f = self.linkStatusLbl.frame
+            f.size.width = active ? (fullW - 114) : fullW
+            self.linkStatusLbl.frame = f
+            if paused {
+                self.linkPauseBtn.updateAppearance(symbol: "play.fill", title: "Resume", accent: ACCENT_TEAL)
+                self.linkProgressFill.layer?.backgroundColor = ACCENT_GOLD.cgColor
+            } else {
+                self.linkPauseBtn.updateAppearance(symbol: "pause.fill", title: "Pause", accent: ACCENT_GOLD)
+                self.linkProgressFill.layer?.backgroundColor = ACCENT_TEAL.cgColor
+            }
+        }
+    }
+
+    func togglePauseActiveLinkDownload() {
+        stateLock.lock()
+        guard let proc = activeLinkProcess, proc.isRunning else {
+            stateLock.unlock()
+            return
+        }
+        let pid = proc.processIdentifier
+        let newPaused = !linkDownloadPaused
+        linkDownloadPaused = newPaused
+        let curProg = activeTransferProgress ?? 0.0
+        activeTransferLabel = newPaused ? "Paused" : "Downloading"
+        stateLock.unlock()
+
+        signalProcessTree(rootPid: pid, sig: newPaused ? SIGSTOP : SIGCONT)
+        let pct = Int(round(min(100, max(1, curProg * 100))))
+        setLinkDownloadControlsVisible(active: true, paused: newPaused)
+        setLinkProgress(
+            pct,
+            status: newPaused ? "Paused · \(pct)%" : "Downloading · \(pct)%",
+            color: newPaused ? ACCENT_GOLD : ACCENT_TEAL
+        )
+        DispatchQueue.main.async { [weak self] in self?.refreshUI() }
+    }
+
+    func stopActiveLinkDownload(silent: Bool) {
+        stateLock.lock()
+        guard let proc = activeLinkProcess else {
+            stateLock.unlock()
+            return
+        }
+        let pid = proc.processIdentifier
+        let wasPaused = linkDownloadPaused
+        linkDownloadCancelled = true
+        linkDownloadPaused = false
+        activeLinkProcess = nil
+        stateLock.unlock()
+
+        if wasPaused {
+            signalProcessTree(rootPid: pid, sig: SIGCONT)
+        }
+        signalProcessTree(rootPid: pid, sig: SIGTERM)
+
+        let outRoot = outputRootURL()
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.65) { [weak self] in
+            if proc.isRunning {
+                self?.signalProcessTree(rootPid: pid, sig: SIGKILL)
+            }
+            let stageDir = outRoot.appendingPathComponent(".siphon_stage_\(pid)")
+            try? FileManager.default.removeItem(at: stageDir)
+        }
+
+        if !silent {
+            setLinkDownloadControlsVisible(active: false, paused: false)
+            setLinkProgress(nil, status: "Download stopped", color: INK_SECONDARY)
+            DispatchQueue.main.async { [weak self] in self?.refreshUI() }
         }
     }
 
@@ -4046,6 +4218,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
         stateLock.lock()
         if linkBusy { stateLock.unlock(); return }
         linkBusy = true
+        linkDownloadPaused = false
+        linkDownloadCancelled = false
         if !andTranscribe { activeDownloadOnlyCount += 1 }
         stateLock.unlock()
 
@@ -4060,6 +4234,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
 
         let outRoot = outputRootURL()
         try? FileManager.default.createDirectory(at: outRoot, withIntermediateDirectories: true)
+        setLinkDownloadControlsVisible(active: true, paused: false)
         setLinkProgress(2, status: "Resolving link…", color: ACCENT_TEAL)
         stateLock.lock()
         activeTransferLabel = "Resolving…"
@@ -4073,12 +4248,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
             defer {
                 self.stateLock.lock()
                 self.linkBusy = false
+                self.activeLinkProcess = nil
+                self.linkDownloadPaused = false
                 if !andTranscribe { self.activeDownloadOnlyCount = max(0, self.activeDownloadOnlyCount - 1) }
                 if !handedOffToASR {
                     self.activeTransferLabel = nil
                     self.activeTransferProgress = nil
                 }
                 self.stateLock.unlock()
+                self.setLinkDownloadControlsVisible(active: false, paused: false)
                 DispatchQueue.main.async { [weak self] in self?.refreshUI() }
             }
 
@@ -4152,12 +4330,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
                         if let rawPct = Int(s.dropFirst("PROGRESS:".count)) {
                             let pct = max(1, min(100, rawPct))
                             let frac = CGFloat(pct) / 100.0
-                            self?.setLinkProgress(pct, status: "Downloading · \(pct)%", color: ACCENT_TEAL)
                             self?.stateLock.lock()
-                            self?.activeTransferLabel = "Downloading"
-                            self?.activeTransferProgress = frac
+                            let isPaused = self?.linkDownloadPaused ?? false
+                            let isCancelled = self?.linkDownloadCancelled ?? false
+                            if !isCancelled {
+                                self?.activeTransferProgress = frac
+                                if !isPaused {
+                                    self?.activeTransferLabel = "Downloading"
+                                }
+                            }
                             self?.stateLock.unlock()
-                            DispatchQueue.main.async { [weak self] in self?.refreshUI() }
+                            if !isCancelled && !isPaused {
+                                self?.setLinkProgress(pct, status: "Downloading · \(pct)%", color: ACCENT_TEAL)
+                                DispatchQueue.main.async { [weak self] in self?.refreshUI() }
+                            }
                         }
                     } else if s.hasPrefix("RESULT:") {
                         let payload = String(s.dropFirst("RESULT:".count))
@@ -4175,6 +4361,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
 
             var rc: Int32 = -1
             if (try? proc.run()) != nil {
+                self.stateLock.lock()
+                self.activeLinkProcess = proc
+                self.stateLock.unlock()
                 proc.waitUntilExit()
                 rc = proc.terminationStatus
             }
@@ -4183,6 +4372,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
             tail.append(Data("\n".utf8))
             processLines(tail)
             let errOut = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+
+            self.stateLock.lock()
+            let wasCancelled = self.linkDownloadCancelled
+            self.stateLock.unlock()
+            if wasCancelled {
+                self.setLinkProgress(nil, status: "Download stopped", color: INK_SECONDARY)
+                return
+            }
 
             bufLock.lock()
             let parsed = resultJSON
