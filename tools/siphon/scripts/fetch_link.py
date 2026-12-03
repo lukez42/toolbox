@@ -1729,13 +1729,18 @@ def probe_ytdlp(url: str, platform: str, preferred_lang: str = "en") -> dict[str
                 elif is_orig:
                     audio_map[base]["is_original"] = True
 
+    # Only display FPS per dropdown row when frame rate actually varies across resolutions
+    # (e.g. 60fps on 720p+ vs 30fps on 480p-); otherwise show FPS once in the bottom summary line.
+    distinct_fps = {tb["fps"] for tb in tier_best.values() if tb["fps"] > 0}
+    fps_varies = len(distinct_fps) > 1
+
     resolutions: list[dict[str, Any]] = []
     for h in sorted(tier_best.keys(), reverse=True):
         tb = tier_best[h]
         total_b = tb["v_bytes"] + (best_audio_bytes if (tb["v_bytes"] > 0 and tb["needs_audio"]) else 0)
         resolutions.append({
             "id": str(h),
-            "label": resolution_label(h, tb["is_hdr"], tb["fps"], total_b),
+            "label": resolution_label(h, tb["is_hdr"], tb["fps"] if fps_varies else 0, total_b),
             "fps": tb["fps"],
             "is_hdr": tb["is_hdr"],
             "est_bytes": total_b,
@@ -1989,10 +1994,12 @@ def probe_douyin(url: str) -> dict[str, Any]:
         if tier >= 240:
             tier_best[tier] = {"score": (0, 0, sz), "fps": 0, "bytes": sz}
 
+    distinct_fps = {tb["fps"] for tb in tier_best.values() if tb["fps"] > 0}
+    fps_varies = len(distinct_fps) > 1
     resolutions = [
         {
             "id": str(h),
-            "label": resolution_label(h, False, tier_best[h]["fps"], tier_best[h]["bytes"]),
+            "label": resolution_label(h, False, tier_best[h]["fps"] if fps_varies else 0, tier_best[h]["bytes"]),
             "fps": tier_best[h]["fps"],
             "is_hdr": False,
             "est_bytes": tier_best[h]["bytes"],
