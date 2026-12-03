@@ -1389,12 +1389,12 @@ def fetch_ytdlp(
                     raw_pct = float(m.group(1))
                     if is_two_stream:
                         if stream_idx <= 1:
-                            mapped = int(5 + raw_pct * 0.73)
+                            mapped = int(1 + raw_pct * 0.89)
                         else:
-                            mapped = int(78 + raw_pct * 0.17)
+                            mapped = int(90 + raw_pct * 0.05)
                     else:
-                        mapped = int(5 + raw_pct * 0.90)
-                    mapped = min(95, max(5, mapped))
+                        mapped = int(1 + raw_pct * 0.94)
+                    mapped = min(95, max(1, mapped))
                     if mapped > last_emitted_pct:
                         emit("PROGRESS", mapped)
                         last_emitted_pct = mapped

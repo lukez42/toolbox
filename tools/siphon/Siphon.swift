@@ -830,12 +830,12 @@ func renderSiphonMenuIcon(mode: String, phase: CGFloat = 0, progress: CGFloat = 
             NSGraphicsContext.current?.compositingOperation = .sourceOver
         } else if mode == "wave" {
             // Option 1: Rising liquid progress fill with smooth curvier Yin-Yang ripple inside the teardrop
-            let p = max(0.08, min(1.0, progress))
-            let minY: CGFloat = 2.8
-            let maxY: CGFloat = 15.6
+            let p = max(0.03, min(1.0, progress))
+            let minY: CGFloat = 2.4
+            let maxY: CGFloat = 15.8
             let levelY = minY + (maxY - minY) * p
-            let edgeDamp = min(1.0, (1.0 - p) * 5.0 + 0.25)
-            let amp: CGFloat = 1.75 * edgeDamp
+            let edgeDamp = min(1.0, (1.0 - p) * 5.0 + 0.22)
+            let amp: CGFloat = 1.65 * edgeDamp
 
             NSGraphicsContext.saveGraphicsState()
             drop.addClip()
@@ -3303,8 +3303,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
     func startAnimTimerIfNeeded() {
         guard animTimer == nil else { return }
         animPhase = 0
-        displayProgress = 0.10
-        animTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 18.0, repeats: true) { [weak self] _ in
+        stateLock.lock()
+        let initialGoal = (transcribingName != nil) ? targetProgress : (activeTransferProgress ?? 0.02)
+        stateLock.unlock()
+        displayProgress = min(0.04, initialGoal)
+        let timer = Timer(timeInterval: 1.0 / 18.0, repeats: true) { [weak self] _ in
             guard let self = self else { return }
             self.animPhase += 0.22
 
@@ -3312,7 +3315,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
             if let pStart = self.previewStart, let pEnd = self.previewUntil, pEnd > Date() {
                 let total = max(0.1, pEnd.timeIntervalSince(pStart))
                 let frac = CGFloat(min(1.0, max(0.0, Date().timeIntervalSince(pStart) / total)))
-                goal = 0.12 + 0.88 * frac
+                goal = frac
             } else {
                 self.stateLock.lock()
                 if self.transcribingName != nil {
@@ -3325,13 +3328,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
                 self.stateLock.unlock()
             }
 
-            // Fluidly ease liquid level upward toward real transcription progress
-            self.displayProgress += (goal - self.displayProgress) * 0.10
+            // Fluidly ease menu bar liquid level to exact synced progress (0.0...1.0)
+            self.displayProgress += (goal - self.displayProgress) * 0.14
             let mode = self.settings.menu_anim_style == "dot" ? "dot" : "wave"
             if let btn = self.statusItem.button {
                 btn.image = renderSiphonMenuIcon(mode: mode, phase: self.animPhase, progress: self.displayProgress)
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        animTimer = timer
     }
 
     func stopAnimTimer() {
@@ -3378,8 +3383,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
             statusLbl.textColor = ACCENT_TEAL
             mStatus.title = "Transcribing · \(pct)%"
         } else if let tLabel = transferLabel {
-            if let tp = transferProg, tp > 0.14 {
-                let pct = Int(round(min(99, max(1, tp * 100))))
+            if let tp = transferProg, tp > 0.0, tLabel == "Downloading" || tLabel == "Merging…" {
+                let pct = Int(round(min(100, max(1, tp * 100))))
                 statusLbl.stringValue = "\(tLabel) · \(pct)%"
                 mStatus.title = "\(tLabel) · \(pct)%"
             } else {
@@ -4055,10 +4060,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
 
         let outRoot = outputRootURL()
         try? FileManager.default.createDirectory(at: outRoot, withIntermediateDirectories: true)
-        setLinkProgress(6, status: "Resolving link…", color: ACCENT_TEAL)
+        setLinkProgress(2, status: "Resolving link…", color: ACCENT_TEAL)
         stateLock.lock()
         activeTransferLabel = "Resolving…"
-        activeTransferProgress = 0.12
+        activeTransferProgress = 0.02
         stateLock.unlock()
         DispatchQueue.main.async { [weak self] in self?.refreshUI() }
 
@@ -4122,31 +4127,37 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
                         let msg = String(s.dropFirst("STATUS:".count))
                         let isMerging = msg.localizedCaseInsensitiveContains("merging")
                         let isCaptions = msg.localizedCaseInsensitiveContains("caption")
-                        let barPct = isMerging ? 96 : (isCaptions ? 45 : 14)
-                        self?.setLinkProgress(barPct, status: msg, color: isCaptions ? ACCENT_GOLD : ACCENT_TEAL)
                         self?.stateLock.lock()
+                        let curProg = self?.activeTransferProgress ?? 0.0
+                        let nextProg: CGFloat
                         if isMerging {
                             self?.activeTransferLabel = "Merging…"
-                            self?.activeTransferProgress = 0.96
+                            nextProg = max(curProg, 0.96)
                         } else if isCaptions {
                             self?.activeTransferLabel = "Captions…"
-                            self?.activeTransferProgress = 0.55
+                            nextProg = max(curProg, 0.45)
                         } else if msg.hasPrefix("Downloading") {
                             self?.activeTransferLabel = "Downloading"
-                            if (self?.activeTransferProgress ?? 0) < 0.14 { self?.activeTransferProgress = 0.14 }
+                            nextProg = max(curProg, 0.03)
                         } else {
                             self?.activeTransferLabel = "Fetching…"
-                            if (self?.activeTransferProgress ?? 0) < 0.14 { self?.activeTransferProgress = 0.14 }
+                            nextProg = max(curProg, 0.03)
                         }
+                        self?.activeTransferProgress = nextProg
                         self?.stateLock.unlock()
+                        let barPct = Int(round(nextProg * 100.0))
+                        self?.setLinkProgress(barPct, status: msg, color: isCaptions ? ACCENT_GOLD : ACCENT_TEAL)
+                        DispatchQueue.main.async { [weak self] in self?.refreshUI() }
                     } else if s.hasPrefix("PROGRESS:") {
-                        if let pct = Int(s.dropFirst("PROGRESS:".count)) {
+                        if let rawPct = Int(s.dropFirst("PROGRESS:".count)) {
+                            let pct = max(1, min(100, rawPct))
+                            let frac = CGFloat(pct) / 100.0
                             self?.setLinkProgress(pct, status: "Downloading · \(pct)%", color: ACCENT_TEAL)
-                            let mapped = 0.12 + 0.86 * (CGFloat(max(0, min(100, pct))) / 100.0)
                             self?.stateLock.lock()
                             self?.activeTransferLabel = "Downloading"
-                            self?.activeTransferProgress = mapped
+                            self?.activeTransferProgress = frac
                             self?.stateLock.unlock()
+                            DispatchQueue.main.async { [weak self] in self?.refreshUI() }
                         }
                     } else if s.hasPrefix("RESULT:") {
                         let payload = String(s.dropFirst("RESULT:".count))
@@ -4534,8 +4545,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
     private func pollDownloadTask(videoId: String, videoTitle: String, taskId: Int, downloadDir: String, andTranscribe: Bool) {
         stateLock.lock()
         activeTransferLabel = "Downloading"
-        activeTransferProgress = 0.12
+        activeTransferProgress = 0.02
         stateLock.unlock()
+        DispatchQueue.main.async { [weak self] in self?.refreshUI() }
         defer {
             finishDownloadOnlySlotIfNeeded(andTranscribe: andTranscribe)
             stateLock.lock()
@@ -4608,8 +4620,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
                 updateVideoState(id: videoId, state: .downloading(progress: pct), taskId: taskId)
                 stateLock.lock()
                 activeTransferLabel = "Downloading"
-                activeTransferProgress = 0.12 + 0.86 * (CGFloat(pct) / 100.0)
+                activeTransferProgress = CGFloat(pct) / 100.0
                 stateLock.unlock()
+                DispatchQueue.main.async { [weak self] in self?.refreshUI() }
             case 5: // completed
                 var finalPath = foundPath ?? ""
                 if finalPath.isEmpty || !FileManager.default.fileExists(atPath: finalPath) {
