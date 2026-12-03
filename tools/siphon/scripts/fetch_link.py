@@ -92,6 +92,8 @@ def detect_platform(url: str) -> str:
         return "bilibili"
     if "youtube.com" in low or "youtu.be" in low:
         return "youtube"
+    if "instagram.com" in low or "instagr.am" in low:
+        return "instagram"
     if DIRECT_IMAGE_EXT_RE.search(low):
         return "image"
     return "web"
@@ -2319,6 +2321,229 @@ def probe_xiaohongshu(url: str) -> dict[str, Any]:
     }
 
 
+def _best_ig_image_url(node: dict[str, Any]) -> str:
+    cands = ((node.get("image_versions2") or {}).get("candidates") or [])
+    if isinstance(cands, list) and cands:
+        # Candidates with explicit dimensions: pick largest area; otherwise candidates[0] is full-res original
+        sized = [c for c in cands if isinstance(c, dict) and c.get("url") and (c.get("width") or c.get("height"))]
+        if sized:
+            best = max(sized, key=lambda c: int(c.get("width") or 0) * int(c.get("height") or 0))
+            return str(best["url"])
+        for c in cands:
+            if isinstance(c, dict) and c.get("url"):
+                return str(c["url"])
+    return str(node.get("display_uri") or node.get("display_url") or "")
+
+
+def _extract_instagram_media_info(url: str) -> dict[str, Any] | None:
+    """Fetches public Instagram post/carousel/Reel JSON anonymously using yt-dlp's Instagram SJS/GraphQL extractor."""
+    try:
+        import yt_dlp
+        from yt_dlp.extractor.instagram import InstagramIE, _id_to_pk
+        from yt_dlp.utils import filter_dict, traverse_obj, urlencode_postdata
+    except Exception:
+        return None
+
+    try:
+        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "proxy": ""}) as ydl:
+            ie = InstagramIE(ydl)
+            ie.initialize()
+            m = ie._match_valid_url(url)
+            if not m:
+                return None
+            sc = m.group("id")
+            media_id = str(_id_to_pk(sc))
+            product_info: dict[str, Any] | None = None
+
+            # 1. Try GraphQL if curl-cffi impersonation is available
+            if getattr(ie, "_can_impersonate", False):
+                try:
+                    api_check = ie._download_json(
+                        f"{ie._API_BASE_URL}/web/get_ruling_for_content/", sc,
+                        "Checking", errnote=False, fatal=False,
+                        impersonate=True, headers=ie._api_headers,
+                        query={"content_type": "MEDIA", "target_id": media_id},
+                    ) or {}
+                    csrf = ie._get_cookies("https://www.instagram.com").get("csrftoken")
+                    csrf_val = csrf.value if (csrf and api_check.get("status") == "ok") else None
+                    resp = ie._download_json(
+                        "https://www.instagram.com/api/graphql", sc,
+                        fatal=False, impersonate=True,
+                        headers=filter_dict({
+                            **ie._api_headers,
+                            "X-FB-Friendly-Name": "PolarisLoggedOutDesktopWWWPostRootContentQuery",
+                            "X-CSRFToken": csrf_val,
+                            "X-FB-LSD": ie._lsd_token,
+                            "X-Requested-With": "XMLHttpRequest",
+                            "Referer": url,
+                        }),
+                        data=urlencode_postdata({
+                            "lsd": ie._lsd_token,
+                            "fb_api_caller_class": "RelayModern",
+                            "fb_api_req_friendly_name": "PolarisLoggedOutDesktopWWWPostRootContentQuery",
+                            "server_timestamps": "true",
+                            "variables": json.dumps({"media_id": media_id}, separators=(",", ":")),
+                            "doc_id": "27130156389949648",
+                        }),
+                    )
+                    product_info = traverse_obj(resp, ("data", "xig_polaris_media", "if_not_gated_logged_out", {dict}))
+                except Exception:
+                    product_info = None
+
+            # 2. Anonymous webpage SJS RelayPrefetchedStreamCache (fast, zero login!)
+            if not product_info:
+                webpage, _ = ie._download_webpage_handle(
+                    f"https://www.instagram.com/p/{sc}", sc, impersonate=getattr(ie, "_can_impersonate", False)
+                )
+                media = traverse_obj(webpage, (
+                    {ie._SJS_RE.findall}, ..., {json.loads},
+                    "require", ..., ..., ..., "__bbox", "require",
+                    lambda _, v: v[0] == "RelayPrefetchedStreamCache", ...,
+                    lambda _, v: v["__bbox"]["result"]["data"]["xig_polaris_media"],
+                    "__bbox", "result", "data", "xig_polaris_media", {dict}, any,
+                ))
+                product_info = traverse_obj(media, ("if_not_gated_logged_out", {dict}))
+
+            if isinstance(product_info, dict) and product_info:
+                product_info["_shortcode"] = sc
+                return product_info
+    except Exception:
+        return None
+    return None
+
+
+def _parse_instagram_post(info: dict[str, Any]) -> dict[str, Any]:
+    sc = str(info.get("_shortcode") or info.get("code") or "instagram_post")
+    user = info.get("user") or {}
+    username = (user.get("username") or "").strip()
+    full_name = (user.get("full_name") or "").strip()
+    author = f"@{username}" if username else full_name
+    channel_url = f"https://www.instagram.com/{username}/" if username else ""
+    raw_caption = ((info.get("caption") or {}).get("text") or "").strip()
+    caption, hashtags = clean_caption_and_hashtags(raw_caption)
+    first_line = next((ln.strip() for ln in caption.splitlines() if ln.strip()), "")
+    display_title = (first_line[:72] if first_line else "") or (f"{author} ({sc})" if author else f"Instagram {sc}")
+    published_at = format_timestamp(info.get("taken_at"))
+    stats = {
+        "likes": info.get("like_count"),
+        "comments": info.get("comment_count"),
+    }
+
+    image_urls: list[str] = []
+    video_urls: list[str] = []
+    carousel = info.get("carousel_media") or []
+    if isinstance(carousel, list) and carousel:
+        for slide in carousel:
+            if not isinstance(slide, dict):
+                continue
+            vids = slide.get("video_versions") or []
+            if isinstance(vids, list) and vids and vids[0].get("url"):
+                video_urls.append(str(vids[0]["url"]))
+            else:
+                iu = _best_ig_image_url(slide)
+                if iu:
+                    image_urls.append(iu)
+    else:
+        vids = info.get("video_versions") or []
+        if isinstance(vids, list) and vids and vids[0].get("url"):
+            video_urls.append(str(vids[0]["url"]))
+        else:
+            iu = _best_ig_image_url(info)
+            if iu:
+                image_urls.append(iu)
+
+    return {
+        "shortcode": sc,
+        "title": display_title,
+        "author": author,
+        "channel_url": channel_url,
+        "caption": caption,
+        "hashtags": hashtags,
+        "published_at": published_at,
+        "stats": stats,
+        "image_urls": image_urls,
+        "video_urls": video_urls,
+        "has_video": len(video_urls) > 0,
+        "has_images": len(image_urls) > 0,
+    }
+
+
+def fetch_instagram(
+    url: str,
+    out_root: Path,
+    mode: str,
+    preferred_lang: str = "en",
+    quality: str = "1080",
+    allow_auto_cc: bool = False,
+) -> dict[str, Any]:
+    emit("STATUS", "Resolving Instagram post…")
+    raw_info = _extract_instagram_media_info(url)
+    if raw_info:
+        parsed = _parse_instagram_post(raw_info)
+        # Pure photo or photo carousel post (yt-dlp throws "There is no video in this post" on these!)
+        if parsed["has_images"] and not parsed["has_video"]:
+            emit("TITLE", parsed["title"])
+            safe_title = sanitize_filename(parsed["title"], fallback=f"instagram_{parsed['shortcode']}")
+            bundle_dir = bundle_dir_for(out_root, safe_title, fallback=f"instagram_{parsed['shortcode']}")
+            headers = {"User-Agent": DEFAULT_UA, "Referer": "https://www.instagram.com/"}
+            saved_names = download_images_into_bundle(parsed["image_urls"], bundle_dir, headers)
+            md_path, _ = write_post_bundle_meta(
+                bundle_dir,
+                platform="instagram",
+                url=url,
+                title=parsed["title"],
+                author=parsed["author"],
+                channel_url=parsed["channel_url"],
+                caption=parsed["caption"],
+                hashtags=parsed["hashtags"],
+                published_at=parsed["published_at"],
+                stats=parsed["stats"],
+                media_type="images",
+                media_files=saved_names,
+            )
+            return {
+                "ok": True,
+                "platform": "instagram",
+                "media_type": "images",
+                "image_count": len(saved_names),
+                "hashtag_count": len(parsed["hashtags"]),
+                "title": parsed["title"],
+                "author": parsed["author"],
+                "duration": 0,
+                "bundle_dir": str(bundle_dir),
+                "file_path": str(bundle_dir),
+                "post_md_path": str(md_path),
+            }
+    # Video / Reel / mixed carousel -> standard yt-dlp pipeline
+    return fetch_ytdlp(url, "instagram", out_root, mode, preferred_lang, quality, allow_auto_cc=allow_auto_cc)
+
+
+def probe_instagram(url: str, preferred_lang: str = "en") -> dict[str, Any]:
+    raw_info = _extract_instagram_media_info(url)
+    if raw_info:
+        parsed = _parse_instagram_post(raw_info)
+        if parsed["has_images"] and not parsed["has_video"]:
+            return {
+                "ok": True,
+                "probe": True,
+                "platform": "instagram",
+                "media_type": "images",
+                "title": parsed["title"],
+                "author": parsed["author"],
+                "duration": 0,
+                "max_fps": 0,
+                "is_hdr": False,
+                "chapter_count": 0,
+                "image_count": len(parsed["image_urls"]),
+                "hashtag_count": len(parsed["hashtags"]),
+                "resolutions": [],
+                "audio_langs": [],
+                "caption_langs": [],
+                "auto_caption_langs": [],
+            }
+    return probe_ytdlp(url, "instagram", preferred_lang)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Universal multi-platform media, caption & subtitle bundler for Siphon")
     parser.add_argument("input", help="URL or raw share text containing a URL")
@@ -2350,6 +2575,8 @@ def main() -> None:
                 res = probe_douyin(url)
             elif platform == "xiaohongshu":
                 res = probe_xiaohongshu(url)
+            elif platform == "instagram":
+                res = probe_instagram(url, args.lang)
             else:
                 res = probe_ytdlp(url, platform, args.lang)
             emit("RESULT", res)
@@ -2362,6 +2589,8 @@ def main() -> None:
             res = fetch_direct_image(url, args.out)
         elif platform == "douyin":
             res = fetch_douyin(url, args.out, args.mode, args.quality)
+        elif platform == "instagram":
+            res = fetch_instagram(url, args.out, args.mode, args.lang, args.quality, allow_auto_cc=args.allow_auto_cc)
         elif platform == "xiaohongshu":
             if "rednote.com" in url.lower():
                 res = fetch_xiaohongshu_playwright(url, args.out, args.mode)

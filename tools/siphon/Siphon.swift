@@ -2403,6 +2403,8 @@ func compactDisplayTitle(_ raw: String) -> String {
         if low.contains("bilibili") || low.contains("b23.tv") { return "Bilibili video…" }
         if low.contains("douyin") { return "Douyin post…" }
         if low.contains("xiaohongshu") || low.contains("rednote") || low.contains("xhslink") { return "RedNote post…" }
+        if low.contains("instagram") || low.contains("instagr.am") { return "Instagram post…" }
+        if low.contains("x.com") || low.contains("twitter.com") { return "X post…" }
         return "Resolving link…"
     }
     // Strip trailing SEO pipe suffixes (" | English Subtitles | 2026") while keeping the core recognizable title
@@ -3357,7 +3359,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
         linkView.isHidden = true
         vib.addSubview(linkView)
 
-        let linkHint = NSTextField(labelWithString: "Douyin · XHS · Bilibili · YouTube")
+        let linkHint = NSTextField(labelWithString: "Douyin · XHS · Bili · YT · IG")
         linkHint.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
         linkHint.textColor = INK_SECONDARY
         linkHint.frame = NSRect(x: 18, y: contentH - 20, width: 200, height: 15)
@@ -3456,6 +3458,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
         let jobsFrame = NSRect(x: 18, y: 0, width: w - 36, height: max(54, actionY - 22))
         linkJobsScroll = NSScrollView(frame: jobsFrame)
         linkJobsScroll.drawsBackground = false
+        linkJobsScroll.scrollerStyle = .overlay
         linkJobsScroll.hasVerticalScroller = true
         linkJobsScroll.autohidesScrollers = true
         linkJobsScroll.borderType = .noBorder
