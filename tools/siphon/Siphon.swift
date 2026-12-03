@@ -1217,8 +1217,13 @@ class CompactPillButton: NSControl {
 
         var textX: CGFloat = 7
         if let sym = symbol {
-            iconView.frame = NSRect(x: 6, y: (frame.height - 12) / 2, width: 12, height: 12)
-            iconView.image = sfImage(sym, pointSize: 10.5, weight: .semibold)
+            if title.isEmpty {
+                let sz: CGFloat = 11
+                iconView.frame = NSRect(x: (frame.width - sz) / 2, y: (frame.height - sz) / 2, width: sz, height: sz)
+            } else {
+                iconView.frame = NSRect(x: 6, y: (frame.height - 12) / 2, width: 12, height: 12)
+            }
+            iconView.image = sfImage(sym, pointSize: title.isEmpty ? 10.0 : 10.5, weight: .semibold)
             iconView.imageScaling = .scaleProportionallyDown
             iconView.contentTintColor = accent ?? .secondaryLabelColor
             addSubview(iconView)
@@ -1229,6 +1234,7 @@ class CompactPillButton: NSControl {
         label.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
         label.alignment = symbol == nil ? .center : .left
         label.textColor = INK_PRIMARY
+        label.isHidden = title.isEmpty
         label.frame = NSRect(x: symbol == nil ? 4 : textX, y: (frame.height - 14) / 2, width: frame.width - (symbol == nil ? 8 : textX + 4), height: 14)
         addSubview(label)
     }
@@ -1268,7 +1274,8 @@ class CompactPillButton: NSControl {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 7, yRadius: 7)
+        let rad = layer?.cornerRadius ?? 7
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: rad, yRadius: rad)
         if let accent = accentColor {
             accent.withAlphaComponent(isPressed ? 0.34 : (isHovered ? 0.26 : 0.19)).setFill()
             path.fill()
@@ -1280,7 +1287,8 @@ class CompactPillButton: NSControl {
         }
         path.lineWidth = 1.0
         path.stroke()
-        let inner = NSBezierPath(roundedRect: bounds.insetBy(dx: 1.2, dy: 1.2), xRadius: 6, yRadius: 6)
+        let innerRad = max(2, rad - 1)
+        let inner = NSBezierPath(roundedRect: bounds.insetBy(dx: 1.2, dy: 1.2), xRadius: innerRad, yRadius: innerRad)
         SURFACE_SPECULAR.withAlphaComponent(0.30).setStroke()
         inner.lineWidth = 0.7
         inner.stroke()
@@ -3194,33 +3202,35 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
         linkStatusLbl.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
         linkStatusLbl.textColor = INK_SECONDARY
         linkStatusLbl.lineBreakMode = .byTruncatingTail
-        linkStatusLbl.frame = NSRect(x: 18, y: actionY - 21, width: w - 36, height: 14)
+        linkStatusLbl.frame = NSRect(x: 18, y: actionY - 20, width: w - 36, height: 14)
         linkView.addSubview(linkStatusLbl)
 
-        // Compact inline Pause / Stop pills — hidden when idle, revealed cleanly while downloading
+        // Minimalist icon-only Pause / Stop controls (Safari/Finder pattern) — aligned with status + progress bar
         linkStopBtn = CompactPillButton(
-            frame: NSRect(x: w - 18 - 46, y: actionY - 23, width: 46, height: 19),
+            frame: NSRect(x: w - 18 - 22, y: actionY - 28, width: 22, height: 22),
             symbol: "stop.fill",
-            title: "Stop",
-            tooltip: "Stop active download and discard partial temp files",
+            title: "",
+            tooltip: "Stop download and discard temp files",
             accent: .systemRed
         )
+        linkStopBtn.layer?.cornerRadius = 11
         linkStopBtn.isHidden = true
         linkStopBtn.onClick = { [weak self] in self?.stopActiveLinkDownload(silent: false) }
         linkView.addSubview(linkStopBtn)
 
         linkPauseBtn = CompactPillButton(
-            frame: NSRect(x: w - 18 - 46 - 4 - 58, y: actionY - 23, width: 58, height: 19),
+            frame: NSRect(x: w - 18 - 22 - 6 - 22, y: actionY - 28, width: 22, height: 22),
             symbol: "pause.fill",
-            title: "Pause",
-            tooltip: "Pause or resume active download",
+            title: "",
+            tooltip: "Pause download",
             accent: ACCENT_GOLD
         )
+        linkPauseBtn.layer?.cornerRadius = 11
         linkPauseBtn.isHidden = true
         linkPauseBtn.onClick = { [weak self] in self?.togglePauseActiveLinkDownload() }
         linkView.addSubview(linkPauseBtn)
 
-        linkProgressTrack = NSView(frame: NSRect(x: 18, y: actionY - 28, width: w - 36, height: 4))
+        linkProgressTrack = NSView(frame: NSRect(x: 18, y: actionY - 28, width: w - 36 - 58, height: 4))
         linkProgressTrack.wantsLayer = true
         linkProgressTrack.layer?.cornerRadius = 2
         linkProgressTrack.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.14).cgColor
@@ -4105,13 +4115,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
             self.linkStopBtn.isHidden = !active
             let fullW = self.linkView.frame.width - 36
             var f = self.linkStatusLbl.frame
-            f.size.width = active ? (fullW - 114) : fullW
+            f.size.width = active ? (fullW - 58) : fullW
             self.linkStatusLbl.frame = f
+            var tf = self.linkProgressTrack.frame
+            tf.size.width = active ? (fullW - 58) : fullW
+            self.linkProgressTrack.frame = tf
             if paused {
-                self.linkPauseBtn.updateAppearance(symbol: "play.fill", title: "Resume", accent: ACCENT_TEAL)
+                self.linkPauseBtn.updateAppearance(symbol: "play.fill", title: "", accent: ACCENT_TEAL)
+                self.linkPauseBtn.toolTip = "Resume download"
                 self.linkProgressFill.layer?.backgroundColor = ACCENT_GOLD.cgColor
             } else {
-                self.linkPauseBtn.updateAppearance(symbol: "pause.fill", title: "Pause", accent: ACCENT_GOLD)
+                self.linkPauseBtn.updateAppearance(symbol: "pause.fill", title: "", accent: ACCENT_GOLD)
+                self.linkPauseBtn.toolTip = "Pause download"
                 self.linkProgressFill.layer?.backgroundColor = ACCENT_TEAL.cgColor
             }
         }

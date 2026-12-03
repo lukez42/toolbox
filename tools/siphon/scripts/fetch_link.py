@@ -1338,6 +1338,7 @@ def fetch_ytdlp(
     cmd.append(url)
 
     pct_re = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
+    frag_re = re.compile(r"\(frag\s+(\d+)/(\d+)\)")
     staged_path = ""
     raw_title = ""
     author = ""
@@ -1399,9 +1400,19 @@ def fetch_ytdlp(
                     emit("PROGRESS", 96)
                     last_emitted_pct = 96
             else:
+                fm = frag_re.search(s)
                 m = pct_re.search(s)
-                if m:
+                raw_pct: float | None = None
+                if fm:
+                    # HLS native reports bogus `100.0% of ~1.00KiB (frag 0/1657)` on init segment;
+                    # always compute true monotonic progress from actual fragment index!
+                    f_cur = int(fm.group(1))
+                    f_tot = int(fm.group(2))
+                    if f_tot > 0:
+                        raw_pct = min(100.0, max(0.0, (float(f_cur) / float(f_tot)) * 100.0))
+                elif m:
                     raw_pct = float(m.group(1))
+                if raw_pct is not None:
                     if is_two_stream:
                         if stream_idx <= 1:
                             mapped = int(1 + raw_pct * 0.89)
