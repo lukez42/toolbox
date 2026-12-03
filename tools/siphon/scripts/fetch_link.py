@@ -24,6 +24,7 @@ Streams status lines to stdout for live GUI progress:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import datetime
 import glob
 import html as html_lib
@@ -34,6 +35,8 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
+import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -431,7 +434,7 @@ def download_images_into_bundle(
     bundle_dir: Path,
     headers: dict[str, str],
 ) -> list[str]:
-    """Downloads all images into <bundle_dir>/01.jpg, 02.jpg, ... (converting WebP -> JPG)."""
+    """Downloads all images concurrently (up to 6 parallel connections) into <bundle_dir>/01.jpg, 02.jpg, ..."""
     clean_urls: list[str] = []
     seen: set[str] = set()
     for u in image_urls:
@@ -447,50 +450,181 @@ def download_images_into_bundle(
     total = len(clean_urls)
     emit("STATUS", f"Downloading {total} image{'s' if total > 1 else ''}…")
     bundle_dir.mkdir(parents=True, exist_ok=True)
-    saved_names: list[str] = []
 
-    for idx, img_url in enumerate(clean_urls, start=1):
+    results: dict[int, str] = {}
+    done_count = 0
+    done_lock = threading.Lock()
+
+    def _fetch_one(idx: int, img_url: str) -> None:
+        nonlocal done_count
         try:
             data, ctype = http_get_bytes(img_url, headers=headers, timeout=30)
-            if len(data) < 256:
-                continue
-            ext = detect_image_ext(data, ctype, img_url)
-            dest = bundle_dir / f"{idx:02d}.{ext}"
-            dest.write_bytes(data)
-            if ext == "webp":
-                dest = convert_webp_to_jpg_if_possible(dest)
-            saved_names.append(dest.name)
+            if len(data) >= 256:
+                ext = detect_image_ext(data, ctype, img_url)
+                dest = bundle_dir / f"{idx:02d}.{ext}"
+                dest.write_bytes(data)
+                if ext == "webp":
+                    dest = convert_webp_to_jpg_if_possible(dest)
+                with done_lock:
+                    results[idx] = dest.name
         except Exception:
-            continue
-        pct = min(99, max(5, int(idx * 100 / total)))
-        emit("PROGRESS", pct)
+            pass
+        finally:
+            with done_lock:
+                done_count += 1
+                pct = min(99, max(5, int(done_count * 100 / total)))
+                emit("PROGRESS", pct)
 
+    workers = min(6, total)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = [ex.submit(_fetch_one, i, u) for i, u in enumerate(clean_urls, start=1)]
+        concurrent.futures.wait(futs)
+
+    saved_names = [results[i] for i in sorted(results.keys())]
     if not saved_names:
         raise RuntimeError("Failed to download images from post.")
     emit("PROGRESS", 100)
     return saved_names
 
 
+def format_speed_short(bps: float) -> str:
+    if bps <= 0:
+        return ""
+    mbps = bps / (1024.0 * 1024.0)
+    if mbps >= 10.0:
+        return f"{mbps:.0f} MB/s"
+    if mbps >= 1.0:
+        return f"{mbps:.1f} MB/s"
+    kbps = bps / 1024.0
+    if kbps >= 1.0:
+        return f"{kbps:.0f} KB/s"
+    return ""
+
+
 def download_stream(url: str, dest: Path, headers: dict[str, str]) -> Path:
+    """Blazing-fast multi-connection HTTP Range downloader (8 parallel connections for >=4 MB files)
+    with automatic fallback to buffered single-stream download."""
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    tmp = dest.with_suffix(dest.suffix + ".part")
+
+    # Quick Range probe to check total size & multi-connection support
+    total = 0
+    supports_range = False
+    try:
+        probe_headers = dict(headers)
+        probe_headers["Range"] = "bytes=0-0"
+        req = urllib.request.Request(url, headers=probe_headers)
+        with opener.open(req, timeout=15) as resp:
+            cr = resp.headers.get("Content-Range") or ""
+            m = re.search(r"/(\d+)$", cr)
+            if resp.status == 206 and m:
+                total = int(m.group(1))
+                supports_range = True
+            else:
+                total = int(resp.headers.get("Content-Length") or 0)
+    except Exception:
+        supports_range = False
+
+    # Parallel 8-connection download when supported and >= 4 MB
+    if supports_range and total >= 4 * 1024 * 1024:
+        num_parts = 8
+        part_size = (total + num_parts - 1) // num_parts
+        ranges = [
+            (i * part_size, min(total - 1, (i + 1) * part_size - 1))
+            for i in range(num_parts)
+            if i * part_size < total
+        ]
+        try:
+            fd = os.open(str(tmp), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o644)
+            os.ftruncate(fd, total)
+            done_bytes = 0
+            last_pct = -1
+            last_emit_ts = 0.0
+            start_ts = time.monotonic()
+            lock = threading.Lock()
+            abort_ev = threading.Event()
+
+            def _dl_range(start_b: int, end_b: int) -> None:
+                nonlocal done_bytes, last_pct, last_emit_ts
+                cur = start_b
+                local_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                for attempt in range(3):
+                    if abort_ev.is_set() or cur > end_b:
+                        return
+                    try:
+                        rh = dict(headers)
+                        rh["Range"] = f"bytes={cur}-{end_b}"
+                        req_r = urllib.request.Request(url, headers=rh)
+                        with local_opener.open(req_r, timeout=45) as r:
+                            if r.status != 206:
+                                raise RuntimeError(f"Expected 206, got {r.status}")
+                            while cur <= end_b and not abort_ev.is_set():
+                                chunk = r.read(256 * 1024)
+                                if not chunk:
+                                    break
+                                max_len = end_b - cur + 1
+                                if len(chunk) > max_len:
+                                    chunk = chunk[:max_len]
+                                os.pwrite(fd, chunk, cur)
+                                cur += len(chunk)
+                                with lock:
+                                    done_bytes += len(chunk)
+                                    now = time.monotonic()
+                                    pct = min(99, max(1, int(done_bytes * 100 / total)))
+                                    if pct > last_pct or (now - last_emit_ts >= 0.65 and pct >= last_pct):
+                                        spd = format_speed_short(done_bytes / max(0.2, now - start_ts))
+                                        emit("PROGRESS", f"{pct}|{spd}" if spd else pct)
+                                        last_pct = pct
+                                        last_emit_ts = now
+                        if cur > end_b:
+                            return
+                    except Exception:
+                        if attempt == 2:
+                            abort_ev.set()
+                            raise
+                        time.sleep(0.4 * (attempt + 1))
+
+            try:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=len(ranges)) as ex:
+                    futs = [ex.submit(_dl_range, s, e) for s, e in ranges]
+                    for fut in concurrent.futures.as_completed(futs):
+                        fut.result()
+            finally:
+                os.close(fd)
+
+            if not abort_ev.is_set() and tmp.exists() and tmp.stat().st_size == total:
+                tmp.rename(dest)
+                emit("PROGRESS", 100)
+                return dest
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    # Fallback: single high-buffer HTTPS stream
     req = urllib.request.Request(url, headers=headers)
+    start_ts = time.monotonic()
+    last_emit_ts = 0.0
     with opener.open(req, timeout=60) as resp:
         total = int(resp.headers.get("Content-Length") or 0)
         done = 0
         last_pct = -1
-        tmp = dest.with_suffix(dest.suffix + ".part")
         with open(tmp, "wb") as f:
             while True:
-                chunk = resp.read(256 * 1024)
+                chunk = resp.read(512 * 1024)
                 if not chunk:
                     break
                 f.write(chunk)
                 done += len(chunk)
                 if total > 0:
+                    now = time.monotonic()
                     pct = min(99, max(1, int(done * 100 / total)))
-                    if pct != last_pct:
-                        emit("PROGRESS", pct)
+                    if pct > last_pct or (now - last_emit_ts >= 0.65 and pct >= last_pct):
+                        spd = format_speed_short(done / max(0.2, now - start_ts))
+                        emit("PROGRESS", f"{pct}|{spd}" if spd else pct)
                         last_pct = pct
+                        last_emit_ts = now
         tmp.rename(dest)
     emit("PROGRESS", 100)
     return dest
@@ -943,6 +1077,7 @@ def fetch_douyin(url: str, out_root: Path, mode: str, quality: str = "1080") -> 
     if not video_urls:
         raise RuntimeError("No downloadable Douyin video or images found.")
 
+    emit("TITLE", title)
     emit("STATUS", f"Downloading {title[:32]}…")
     dl_dest = bundle_dir / (f".{title}_tmp.mp4" if effective_mode == "audio" else f"{title}.mp4")
     last_err: Exception | None = None
@@ -1141,6 +1276,7 @@ def fetch_xiaohongshu_playwright(url: str, out_root: Path, mode: str) -> dict[st
 
     if dedup_videos:
         bundle_dir = bundle_dir_for(out_root, safe_title, fallback="rednote_video")
+        emit("TITLE", display_title)
         emit("STATUS", f"Downloading {safe_title[:32]}…")
         dest = bundle_dir / f"{safe_title}.mp4"
         last_err: Exception | None = None
@@ -1276,6 +1412,7 @@ def fetch_ytdlp(
         localized_title = fetch_youtube_localized_title(url, lang_code)
 
     if localized_title:
+        emit("TITLE", localized_title)
         safe_stem = sanitize_filename(localized_title, fallback="video")
         out_tmpl = str(stage_dir / f"{safe_stem}.%(ext)s")
     else:
@@ -1293,7 +1430,9 @@ def fetch_ytdlp(
         "--retries", "10",
         "--fragment-retries", "10",
         "--extractor-retries", "3",
-        "--concurrent-fragments", "4",
+        "--concurrent-fragments", "12",
+        "--http-chunk-size", "10M",
+        "--buffer-size", "32K",
         "--ffmpeg-location", os.path.dirname(ffmpeg),
         "-o", out_tmpl,
         "--print", "after_move:FINAL_PATH:%(filepath)s",
@@ -1305,8 +1444,6 @@ def fetch_ytdlp(
     if platform == "youtube" and lang_code in ("en", "zh"):
         yt_lang = "zh-CN" if lang_code == "zh" else "en"
         cmd += ["--extractor-args", f"youtube:lang={yt_lang}"]
-    elif platform == "bilibili":
-        cmd += ["--http-chunk-size", "10M"]
 
     if effective_mode == "audio":
         if use_lang_filter:
@@ -1339,6 +1476,7 @@ def fetch_ytdlp(
 
     pct_re = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
     frag_re = re.compile(r"\(frag\s+(\d+)/(\d+)\)")
+    spd_re = re.compile(r"\bat\s+([\d.]+)\s*(KiB|MiB|GiB|KB|MB|GB)/s", re.I)
     staged_path = ""
     raw_title = ""
     author = ""
@@ -1348,6 +1486,7 @@ def fetch_ytdlp(
     stream_idx = 0
     is_two_stream = (effective_mode == "video")
     last_emitted_pct = -1
+    last_emit_ts = 0.0
 
     proc: subprocess.Popen | None = None
     prev_sigterm = signal.getsignal(signal.SIGTERM)
@@ -1380,6 +1519,8 @@ def fetch_ytdlp(
                 staged_path = s[len("FINAL_PATH:"):].strip()
             elif s.startswith("META_TITLE:"):
                 raw_title = s[len("META_TITLE:"):].strip()
+                if raw_title and not localized_title:
+                    emit("TITLE", raw_title)
             elif s.startswith("META_AUTHOR:"):
                 author = s[len("META_AUTHOR:"):].strip()
             elif s.startswith("META_DURATION:"):
@@ -1421,9 +1562,17 @@ def fetch_ytdlp(
                     else:
                         mapped = int(1 + raw_pct * 0.94)
                     mapped = min(95, max(1, mapped))
-                    if mapped > last_emitted_pct:
-                        emit("PROGRESS", mapped)
+                    now = time.monotonic()
+                    spd_str = ""
+                    sm = spd_re.search(s)
+                    if sm:
+                        val = float(sm.group(1))
+                        unit = sm.group(2).upper().replace("IB", "B")
+                        spd_str = f"{val:.0f} {unit}/s" if val >= 10 else f"{val:.1f} {unit}/s"
+                    if mapped > last_emitted_pct or (spd_str and now - last_emit_ts >= 1.0 and mapped >= last_emitted_pct):
+                        emit("PROGRESS", f"{mapped}|{spd_str}" if spd_str else mapped)
                         last_emitted_pct = mapped
+                        last_emit_ts = now
                 elif "ERROR:" in s:
                     detail = s.split("ERROR:", 1)[1].strip()
                     err_lines.append(detail or "Connection timed out or dropped by server — please retry.")

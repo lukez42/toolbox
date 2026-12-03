@@ -2392,6 +2392,260 @@ struct ProbedLinkInfo {
     let audioLangs: [ProbedAudioLang]
 }
 
+// MARK: - Concurrent Multi-Download Job Model & Compact Transfer Card
+
+func compactDisplayTitle(_ raw: String) -> String {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return "Preparing download…" }
+    if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
+        let low = trimmed.lowercased()
+        if low.contains("youtu") { return "YouTube video…" }
+        if low.contains("bilibili") || low.contains("b23.tv") { return "Bilibili video…" }
+        if low.contains("douyin") { return "Douyin post…" }
+        if low.contains("xiaohongshu") || low.contains("rednote") || low.contains("xhslink") { return "RedNote post…" }
+        return "Resolving link…"
+    }
+    // Strip trailing SEO pipe suffixes (" | English Subtitles | 2026") while keeping the core recognizable title
+    for sep in [" | ", " ｜ ", "|", "｜"] {
+        if let range = trimmed.range(of: sep) {
+            let prefix = String(trimmed[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if prefix.count >= 10 {
+                return prefix
+            }
+        }
+    }
+    return trimmed
+}
+
+enum LinkJobStatusKind {
+    case active
+    case transcribing
+    case done
+    case failed
+}
+
+class LinkDownloadJob {
+    let id: String = UUID().uuidString
+    let sourceInput: String
+    let qualityId: String
+    let qualityTag: String
+    let andTranscribe: Bool
+
+    var fullTitle: String
+    var statusKind: LinkJobStatusKind = .active
+    var statusText: String = "Resolving…"
+    var progress: Int = 2
+    var speedText: String = ""
+    var metaLine: String = ""
+    var revealPath: String = ""
+    var errorMessage: String = ""
+
+    var process: Process?
+    var isPaused: Bool = false
+    var isCancelled: Bool = false
+
+    init(sourceInput: String, qualityId: String, qualityTag: String, andTranscribe: Bool, initialTitle: String) {
+        self.sourceInput = sourceInput
+        self.qualityId = qualityId
+        self.qualityTag = qualityTag
+        self.andTranscribe = andTranscribe
+        self.fullTitle = initialTitle
+    }
+}
+
+class LinkTransferRowView: NSView {
+    private let titleLbl = NSTextField(labelWithString: "")
+    private let subLbl = NSTextField(labelWithString: "")
+    private let pauseBtn: CompactPillButton
+    private let stopBtn: CompactPillButton
+    private let revealBtn: CompactPillButton
+    private let dismissBtn: NSButton
+
+    private var progressFraction: CGFloat? = nil
+    private var progressTint: NSColor = ACCENT_TEAL
+
+    var onTogglePause: (() -> Void)?
+    var onStop: (() -> Void)?
+    var onReveal: (() -> Void)?
+    var onDismiss: (() -> Void)?
+
+    override init(frame: NSRect) {
+        let w = frame.width
+        pauseBtn = CompactPillButton(
+            frame: NSRect(x: w - 10 - 22 - 5 - 22, y: 12, width: 22, height: 22),
+            symbol: "pause.fill",
+            title: "",
+            tooltip: "Pause download",
+            accent: ACCENT_GOLD
+        )
+        pauseBtn.layer?.cornerRadius = 11
+
+        stopBtn = CompactPillButton(
+            frame: NSRect(x: w - 10 - 22, y: 12, width: 22, height: 22),
+            symbol: "stop.fill",
+            title: "",
+            tooltip: "Stop download and discard temp files",
+            accent: .systemRed
+        )
+        stopBtn.layer?.cornerRadius = 11
+
+        revealBtn = CompactPillButton(
+            frame: NSRect(x: w - 26 - 62, y: 12, width: 62, height: 22),
+            symbol: "folder",
+            title: "Reveal",
+            tooltip: "Show downloaded folder in Finder",
+            accent: ACCENT_TEAL
+        )
+
+        dismissBtn = NSButton(frame: NSRect(x: w - 22, y: 15, width: 16, height: 16))
+        dismissBtn.bezelStyle = .inline
+        dismissBtn.isBordered = false
+        dismissBtn.image = sfImage("xmark", pointSize: 9, weight: .semibold)
+        dismissBtn.contentTintColor = INK_SECONDARY
+        dismissBtn.toolTip = "Dismiss from list (keeps files on disk)"
+
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.cornerRadius = 10
+
+        titleLbl.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        titleLbl.textColor = INK_PRIMARY
+        titleLbl.lineBreakMode = .byTruncatingTail
+        titleLbl.frame = NSRect(x: 10, y: 25, width: w - 68, height: 15)
+        addSubview(titleLbl)
+
+        subLbl.font = NSFont.systemFont(ofSize: 10, weight: .medium)
+        subLbl.textColor = ACCENT_TEAL
+        subLbl.lineBreakMode = .byTruncatingTail
+        subLbl.frame = NSRect(x: 10, y: 10, width: w - 68, height: 13)
+        addSubview(subLbl)
+
+        pauseBtn.onClick = { [weak self] in self?.onTogglePause?() }
+        stopBtn.onClick = { [weak self] in self?.onStop?() }
+        revealBtn.onClick = { [weak self] in self?.onReveal?() }
+        dismissBtn.target = self
+        dismissBtn.action = #selector(handleDismissClick)
+
+        addSubview(pauseBtn)
+        addSubview(stopBtn)
+        addSubview(revealBtn)
+        addSubview(dismissBtn)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    @objc private func handleDismissClick() {
+        onDismiss?()
+    }
+
+    func apply(job: LinkDownloadJob) {
+        let w = bounds.width
+        titleLbl.stringValue = compactDisplayTitle(job.fullTitle)
+
+        switch job.statusKind {
+        case .active:
+            pauseBtn.isHidden = false
+            stopBtn.isHidden = false
+            revealBtn.isHidden = true
+            dismissBtn.isHidden = true
+            titleLbl.frame.size.width = w - 70
+            subLbl.frame.size.width = w - 70
+
+            let pct = max(1, min(100, job.progress))
+            progressFraction = CGFloat(pct) / 100.0
+            if job.isPaused {
+                progressTint = ACCENT_GOLD
+                pauseBtn.updateAppearance(symbol: "play.fill", title: "", accent: ACCENT_TEAL)
+                pauseBtn.toolTip = "Resume download"
+                subLbl.stringValue = job.qualityTag.isEmpty ? "Paused · \(pct)%" : "\(job.qualityTag) · Paused · \(pct)%"
+                subLbl.textColor = ACCENT_GOLD
+            } else {
+                progressTint = ACCENT_TEAL
+                pauseBtn.updateAppearance(symbol: "pause.fill", title: "", accent: ACCENT_GOLD)
+                pauseBtn.toolTip = "Pause download"
+                var parts: [String] = []
+                if !job.qualityTag.isEmpty { parts.append(job.qualityTag) }
+                if job.statusText == "Resolving…" || job.statusText == "Fetching…" {
+                    parts.append(job.statusText)
+                } else if job.statusText == "Merging…" {
+                    parts.append("Merging · \(pct)%")
+                } else if job.statusText == "Captions…" {
+                    parts.append("Captions…")
+                } else {
+                    parts.append("\(pct)%")
+                    if !job.speedText.isEmpty { parts.append(job.speedText) }
+                }
+                subLbl.stringValue = parts.joined(separator: " · ")
+                subLbl.textColor = ACCENT_TEAL
+            }
+            toolTip = "\(job.fullTitle)\n\(subLbl.stringValue)"
+
+        case .transcribing:
+            pauseBtn.isHidden = true
+            stopBtn.isHidden = true
+            revealBtn.isHidden = true
+            dismissBtn.isHidden = true
+            titleLbl.frame.size.width = w - 20
+            subLbl.frame.size.width = w - 20
+            progressFraction = 1.0
+            progressTint = ACCENT_GOLD
+            subLbl.stringValue = job.statusText.isEmpty ? "Transcribing…" : job.statusText
+            subLbl.textColor = ACCENT_GOLD
+            toolTip = "\(job.fullTitle)\n\(subLbl.stringValue)"
+
+        case .done:
+            pauseBtn.isHidden = true
+            stopBtn.isHidden = true
+            revealBtn.isHidden = false
+            dismissBtn.isHidden = false
+            titleLbl.frame.size.width = w - 98
+            subLbl.frame.size.width = w - 98
+            progressFraction = nil
+            subLbl.stringValue = job.metaLine
+            subLbl.textColor = INK_SECONDARY
+            toolTip = "\(job.fullTitle)\n\(job.metaLine)"
+
+        case .failed:
+            pauseBtn.isHidden = true
+            stopBtn.isHidden = true
+            revealBtn.isHidden = true
+            dismissBtn.isHidden = false
+            titleLbl.frame.size.width = w - 34
+            subLbl.frame.size.width = w - 34
+            progressFraction = nil
+            subLbl.stringValue = job.errorMessage
+            subLbl.textColor = .systemRed
+            toolTip = "\(job.fullTitle)\n\(job.errorMessage)"
+        }
+
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 10, yRadius: 10)
+        SURFACE_FILL.setFill()
+        path.fill()
+        SURFACE_OUTER_HAIRLINE.setStroke()
+        path.lineWidth = 1.0
+        path.stroke()
+        let inner = NSBezierPath(roundedRect: bounds.insetBy(dx: 1.25, dy: 1.25), xRadius: 9, yRadius: 9)
+        SURFACE_SPECULAR.withAlphaComponent(0.32).setStroke()
+        inner.lineWidth = 0.75
+        inner.stroke()
+
+        if let frac = progressFraction {
+            let trackRect = NSRect(x: 10, y: 2.5, width: bounds.width - 20, height: 2.5)
+            NSColor.labelColor.withAlphaComponent(0.12).setFill()
+            NSBezierPath(roundedRect: trackRect, xRadius: 1.25, yRadius: 1.25).fill()
+
+            let barW = (bounds.width - 20) * min(1.0, max(0.03, frac))
+            let barRect = NSRect(x: 10, y: 2.5, width: barW, height: 2.5)
+            progressTint.withAlphaComponent(0.90).setFill()
+            NSBezierPath(roundedRect: barRect, xRadius: 1.25, yRadius: 1.25).fill()
+        }
+    }
+}
+
 // MARK: - AppDelegate
 
 class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldDelegate {
@@ -2447,25 +2701,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
     var animPill: IconPillToggle!
     var folderRow: FolderRowView!
 
-    // Universal Link Paste UI (Phase 2: Douyin · XHS · Bilibili · YouTube with dynamic probing)
+    // Universal Link Paste UI (Phase 2: Douyin · XHS · Bilibili · YouTube with dynamic probing + parallel downloads)
     var linkTextField: NSTextField!
     var linkQualityPopup: NSPopUpButton!
     var linkLangPopup: NSPopUpButton!
     var saveLinkBtn: CompactPillButton!
     var asrLinkBtn: CompactPillButton!
     var linkStatusLbl: NSTextField!
-    var linkPauseBtn: CompactPillButton!
-    var linkStopBtn: CompactPillButton!
-    var linkProgressFill: NSView!
-    var linkProgressTrack: NSView!
-    var linkResultCard: NSView!
-    var linkResultTitleLbl: NSTextField!
-    var linkResultMetaLbl: NSTextField!
-    var linkLastFilePath: String?
-    var linkBusy = false
-    var activeLinkProcess: Process?
+    var linkJobsScroll: NSScrollView!
+    var linkJobsDocView: FlippedDocumentView!
+    var linkJobs: [LinkDownloadJob] = []
+    var linkRowViews: [String: LinkTransferRowView] = [:]
     var linkDownloadPaused = false
-    var linkDownloadCancelled = false
     var probedLink: ProbedLinkInfo?
     var probeDebounceTimer: Timer?
     var probeProcess: Process?
@@ -2497,7 +2744,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
     var watchTimer: DispatchSourceTimer?
     let workerQueue = DispatchQueue(label: "local.chinesesocial.siphon.worker", qos: .userInitiated)
     let wxQueue = DispatchQueue(label: "local.chinesesocial.siphon.wx", qos: .userInitiated)
-    let downloadQueue = DispatchQueue(label: "local.toolbox.siphon.download", qos: .userInitiated)
+    let downloadQueue = DispatchQueue(label: "local.toolbox.siphon.download", qos: .userInitiated, attributes: .concurrent)
 
     // MARK: Lifecycle
 
@@ -2537,7 +2784,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        stopActiveLinkDownload(silent: true)
+        stopAllLinkDownloads(silent: true)
         cancelActiveProbe()
         feedServer.stop()
         stopAnimTimer()
@@ -3136,7 +3383,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
         linkClearBtn.onClick = { [weak self] in self?.handleClearLinkField() }
         linkView.addSubview(linkClearBtn)
 
-        let linkBoxCard = GlassCardView(frame: NSRect(x: 18, y: contentH - 80, width: w - 36, height: 52))
+        let linkBoxCard = GlassCardView(frame: NSRect(x: 18, y: contentH - 70, width: w - 36, height: 44))
         linkBoxCard.cornerRadius = 11
         linkBoxCard.customFill = adaptiveColor(
             light: NSColor(calibratedWhite: 1.0, alpha: 0.68),
@@ -3144,7 +3391,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
         )
         linkView.addSubview(linkBoxCard)
 
-        linkTextField = NSTextField(frame: NSRect(x: 8, y: 5, width: linkBoxCard.frame.width - 16, height: linkBoxCard.frame.height - 10))
+        linkTextField = NSTextField(frame: NSRect(x: 8, y: 4, width: linkBoxCard.frame.width - 16, height: linkBoxCard.frame.height - 8))
         linkTextField.placeholderString = "Paste any video, photo post, or share link…"
         linkTextField.font = NSFont.systemFont(ofSize: 11.5, weight: .regular)
         linkTextField.textColor = INK_PRIMARY
@@ -3159,7 +3406,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
         linkBoxCard.addSubview(linkTextField)
 
         // Dynamic Options Bar (auto-populated with real Resolutions + Audio/Caption Tracks on paste)
-        let optY = contentH - 110
+        let optY = contentH - 99
         let halfW = (w - 36 - 8) / 2
         linkQualityPopup = NSPopUpButton(frame: NSRect(x: 18, y: optY, width: halfW, height: 24), pullsDown: false)
         linkQualityPopup.controlSize = .small
@@ -3177,12 +3424,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
         linkLangPopup.toolTip = "Detected audio tracks, official captions & AI auto-captions"
         linkView.addSubview(linkLangPopup)
 
-        let actionY = contentH - 144
+        let actionY = contentH - 132
         saveLinkBtn = CompactPillButton(
             frame: NSRect(x: 18, y: actionY, width: halfW, height: 28),
             symbol: "arrow.down.circle",
             title: "Save Media",
-            tooltip: "Save video or photos + post caption & hashtags into one folder",
+            tooltip: "Save video or photos + post caption & hashtags into one folder (supports multiple parallel downloads)",
             accent: ACCENT_TEAL
         )
         saveLinkBtn.onClick = { [weak self] in self?.handleLinkAction(andTranscribe: false) }
@@ -3202,89 +3449,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
         linkStatusLbl.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
         linkStatusLbl.textColor = INK_SECONDARY
         linkStatusLbl.lineBreakMode = .byTruncatingTail
-        linkStatusLbl.frame = NSRect(x: 18, y: actionY - 20, width: w - 36, height: 14)
+        linkStatusLbl.frame = NSRect(x: 18, y: actionY - 18, width: w - 36, height: 14)
         linkView.addSubview(linkStatusLbl)
 
-        // Minimalist icon-only Pause / Stop controls (Safari/Finder pattern) — aligned with status + progress bar
-        linkStopBtn = CompactPillButton(
-            frame: NSRect(x: w - 18 - 22, y: actionY - 28, width: 22, height: 22),
-            symbol: "stop.fill",
-            title: "",
-            tooltip: "Stop download and discard temp files",
-            accent: .systemRed
-        )
-        linkStopBtn.layer?.cornerRadius = 11
-        linkStopBtn.isHidden = true
-        linkStopBtn.onClick = { [weak self] in self?.stopActiveLinkDownload(silent: false) }
-        linkView.addSubview(linkStopBtn)
-
-        linkPauseBtn = CompactPillButton(
-            frame: NSRect(x: w - 18 - 22 - 6 - 22, y: actionY - 28, width: 22, height: 22),
-            symbol: "pause.fill",
-            title: "",
-            tooltip: "Pause download",
-            accent: ACCENT_GOLD
-        )
-        linkPauseBtn.layer?.cornerRadius = 11
-        linkPauseBtn.isHidden = true
-        linkPauseBtn.onClick = { [weak self] in self?.togglePauseActiveLinkDownload() }
-        linkView.addSubview(linkPauseBtn)
-
-        linkProgressTrack = NSView(frame: NSRect(x: 18, y: actionY - 28, width: w - 36 - 58, height: 4))
-        linkProgressTrack.wantsLayer = true
-        linkProgressTrack.layer?.cornerRadius = 2
-        linkProgressTrack.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.14).cgColor
-        linkProgressTrack.isHidden = true
-        linkView.addSubview(linkProgressTrack)
-
-        linkProgressFill = NSView(frame: NSRect(x: 0, y: 0, width: 12, height: 4))
-        linkProgressFill.wantsLayer = true
-        linkProgressFill.layer?.cornerRadius = 2
-        linkProgressFill.layer?.backgroundColor = ACCENT_TEAL.cgColor
-        linkProgressTrack.addSubview(linkProgressFill)
-
-        // Adaptive Liquid Glass result card for last completed link download
-        let resultCard = GlassCardView(frame: NSRect(x: 18, y: 2, width: w - 36, height: 50))
-        resultCard.cornerRadius = 10
-        resultCard.isHidden = true
-        linkResultCard = resultCard
-        linkView.addSubview(linkResultCard)
+        // Scrollable concurrent download tray (1 card sits cleanly; 2+ cards visibly peek & scroll)
+        let jobsFrame = NSRect(x: 18, y: 0, width: w - 36, height: max(54, actionY - 22))
+        linkJobsScroll = NSScrollView(frame: jobsFrame)
+        linkJobsScroll.drawsBackground = false
+        linkJobsScroll.hasVerticalScroller = true
+        linkJobsScroll.autohidesScrollers = true
+        linkJobsScroll.borderType = .noBorder
+        linkJobsDocView = FlippedDocumentView(frame: NSRect(x: 0, y: 0, width: jobsFrame.width, height: jobsFrame.height))
+        linkJobsScroll.documentView = linkJobsDocView
+        linkView.addSubview(linkJobsScroll)
 
         resetLinkDynamicOptions()
-
-        linkResultTitleLbl = NSTextField(labelWithString: "")
-        linkResultTitleLbl.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
-        linkResultTitleLbl.textColor = INK_PRIMARY
-        linkResultTitleLbl.lineBreakMode = .byTruncatingTail
-        linkResultTitleLbl.frame = NSRect(x: 10, y: 31, width: w - 74, height: 16)
-        linkResultCard.addSubview(linkResultTitleLbl)
-
-        let dismissResultBtn = NSButton(frame: NSRect(x: linkResultCard.frame.width - 22, y: 31, width: 16, height: 16))
-        dismissResultBtn.bezelStyle = .inline
-        dismissResultBtn.isBordered = false
-        dismissResultBtn.image = sfImage("xmark", pointSize: 9, weight: .semibold)
-        dismissResultBtn.contentTintColor = INK_SECONDARY
-        dismissResultBtn.toolTip = "Dismiss card (keeps downloaded files on disk)"
-        dismissResultBtn.target = self
-        dismissResultBtn.action = #selector(handleDismissLinkResultCard)
-        linkResultCard.addSubview(dismissResultBtn)
-
-        linkResultMetaLbl = NSTextField(labelWithString: "")
-        linkResultMetaLbl.font = NSFont.systemFont(ofSize: 10, weight: .regular)
-        linkResultMetaLbl.textColor = INK_SECONDARY
-        linkResultMetaLbl.lineBreakMode = .byTruncatingTail
-        linkResultMetaLbl.frame = NSRect(x: 10, y: 15, width: w - 132, height: 14)
-        linkResultCard.addSubview(linkResultMetaLbl)
-
-        let revealLinkBtn = CompactPillButton(
-            frame: NSRect(x: linkResultCard.frame.width - 74, y: 8, width: 64, height: 22),
-            symbol: "folder",
-            title: "Reveal",
-            tooltip: "Show downloaded file in Finder",
-            accent: ACCENT_TEAL
-        )
-        revealLinkBtn.onClick = { [weak self] in self?.handleRevealLastLinkFile() }
-        linkResultCard.addSubview(revealLinkBtn)
 
         // --- TAB 2: CAPTURED FEED VIEW (WeChat Channels) ---
         feedView = NSView(frame: contentFrame)
@@ -3448,7 +3627,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
             statusLbl.textColor = ACCENT_TEAL
             mStatus.title = "Transcribing · \(pct)%"
         } else if let tLabel = transferLabel {
-            if let tp = transferProg, tp > 0.0, tLabel == "Downloading" || tLabel == "Paused" || tLabel == "Merging…" {
+            let showPct = tLabel.hasPrefix("Downloading") || tLabel.hasPrefix("Paused") || tLabel == "Merging…"
+            if let tp = transferProg, tp > 0.0, showPct {
                 let pct = Int(round(min(100, max(1, tp * 100))))
                 statusLbl.stringValue = "\(tLabel) · \(pct)%"
                 mStatus.title = "\(tLabel) · \(pct)%"
@@ -3456,7 +3636,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
                 statusLbl.stringValue = tLabel
                 mStatus.title = tLabel
             }
-            statusLbl.textColor = (tLabel == "Paused") ? ACCENT_GOLD : ACCENT_TEAL
+            statusLbl.textColor = tLabel.hasPrefix("Paused") ? ACCENT_GOLD : ACCENT_TEAL
         } else if isPreviewing {
             let styleName = settings.menu_anim_style == "dot" ? "Corner Dot" : "Liquid Fill"
             let pct = Int(round(min(100, max(0, displayProgress * 100))))
@@ -3883,7 +4063,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
 
     func scheduleLinkProbe(for rawText: String, delay: TimeInterval) {
         cancelActiveProbe()
-        guard !linkBusy else { return }
         let seq = probeSeq
         probeDebounceTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
             self?.runLinkProbe(rawText: rawText, seq: seq)
@@ -3893,7 +4072,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
     func runLinkProbe(rawText: String, seq: Int) {
         guard let scriptURL = Bundle.main.url(forResource: "fetch_link", withExtension: "py") else { return }
         DispatchQueue.main.async { [weak self] in
-            guard let self = self, self.probeSeq == seq, !self.linkBusy else { return }
+            guard let self = self, self.probeSeq == seq else { return }
             self.linkStatusLbl.stringValue = "Inspecting resolutions, audio & captions…"
             self.linkStatusLbl.textColor = ACCENT_TEAL
         }
@@ -3941,7 +4120,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
             }
 
             DispatchQueue.main.async { [weak self] in
-                guard let self = self, self.probeSeq == seq, !self.linkBusy else { return }
+                guard let self = self, self.probeSeq == seq else { return }
                 self.probeProcess = nil
                 guard let obj = parsed, (obj["ok"] as? Bool) == true else {
                     self.probedLink = nil
@@ -4053,25 +4232,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
         probedLink = nil
         linkTextField.stringValue = ""
         resetLinkDynamicOptions()
-        if !linkBusy {
-            linkStatusLbl.stringValue = "Paste a link — resolutions & captions auto-detect"
-            linkStatusLbl.textColor = INK_SECONDARY
-            linkProgressTrack.isHidden = true
-        }
+        linkStatusLbl.stringValue = "Paste a link — resolutions & captions auto-detect"
+        linkStatusLbl.toolTip = nil
+        linkStatusLbl.textColor = INK_SECONDARY
     }
 
-    @objc func handleRevealLastLinkFile() {
-        guard let path = linkLastFilePath else { return }
+    func revealPathInFinder(_ path: String) {
         let url = URL(fileURLWithPath: path)
         if FileManager.default.fileExists(atPath: url.path) {
             NSWorkspace.shared.activateFileViewerSelecting([url])
         } else {
             handleOpenOutputRoot()
         }
-    }
-
-    @objc func handleDismissLinkResultCard() {
-        linkResultCard.isHidden = true
     }
 
     private func descendantPids(of rootPid: Int32) -> [Int32] {
@@ -4108,104 +4280,179 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
         Darwin.kill(rootPid, sig)
     }
 
-    func setLinkDownloadControlsVisible(active: Bool, paused: Bool) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self, self.linkPauseBtn != nil, self.linkStopBtn != nil else { return }
-            self.linkPauseBtn.isHidden = !active
-            self.linkStopBtn.isHidden = !active
-            let fullW = self.linkView.frame.width - 36
-            var f = self.linkStatusLbl.frame
-            f.size.width = active ? (fullW - 58) : fullW
-            self.linkStatusLbl.frame = f
-            var tf = self.linkProgressTrack.frame
-            tf.size.width = active ? (fullW - 58) : fullW
-            self.linkProgressTrack.frame = tf
-            if paused {
-                self.linkPauseBtn.updateAppearance(symbol: "play.fill", title: "", accent: ACCENT_TEAL)
-                self.linkPauseBtn.toolTip = "Resume download"
-                self.linkProgressFill.layer?.backgroundColor = ACCENT_GOLD.cgColor
-            } else {
-                self.linkPauseBtn.updateAppearance(symbol: "pause.fill", title: "", accent: ACCENT_GOLD)
-                self.linkPauseBtn.toolTip = "Pause download"
-                self.linkProgressFill.layer?.backgroundColor = ACCENT_TEAL.cgColor
-            }
-        }
-    }
-
-    func togglePauseActiveLinkDownload() {
+    func syncAggregateTransferStatus() {
         stateLock.lock()
-        guard let proc = activeLinkProcess, proc.isRunning else {
-            stateLock.unlock()
-            return
+        let active = linkJobs.filter { $0.statusKind == .active && !$0.isCancelled }
+        if active.isEmpty {
+            linkDownloadPaused = false
+            // Preserve Feed tab download status if a Feed download is active
+            let feedActive = capturedVideos.contains {
+                if case .downloading = $0.state { return true }
+                return false
+            }
+            if !feedActive {
+                activeTransferLabel = nil
+                activeTransferProgress = nil
+            }
+        } else if active.count == 1, let j = active.first {
+            linkDownloadPaused = j.isPaused
+            if j.isPaused {
+                activeTransferLabel = "Paused"
+            } else if j.statusText == "Merging…" {
+                activeTransferLabel = "Merging…"
+            } else if j.statusText == "Captions…" {
+                activeTransferLabel = "Captions…"
+            } else if j.statusText == "Resolving…" || j.statusText == "Fetching…" {
+                activeTransferLabel = j.statusText
+            } else {
+                activeTransferLabel = "Downloading"
+            }
+            activeTransferProgress = CGFloat(max(1, min(100, j.progress))) / 100.0
+        } else {
+            let allPaused = active.allSatisfy { $0.isPaused }
+            let sumPct = active.reduce(0) { $0 + max(1, min(100, $1.progress)) }
+            let avgFrac = CGFloat(sumPct) / (CGFloat(active.count) * 100.0)
+            linkDownloadPaused = allPaused
+            activeTransferLabel = allPaused ? "Paused (\(active.count))" : "Downloading (\(active.count))"
+            activeTransferProgress = avgFrac
         }
-        let pid = proc.processIdentifier
-        let newPaused = !linkDownloadPaused
-        linkDownloadPaused = newPaused
-        let curProg = activeTransferProgress ?? 0.0
-        activeTransferLabel = newPaused ? "Paused" : "Downloading"
         stateLock.unlock()
-
-        signalProcessTree(rootPid: pid, sig: newPaused ? SIGSTOP : SIGCONT)
-        let pct = Int(round(min(100, max(1, curProg * 100))))
-        setLinkDownloadControlsVisible(active: true, paused: newPaused)
-        setLinkProgress(
-            pct,
-            status: newPaused ? "Paused · \(pct)%" : "Downloading · \(pct)%",
-            color: newPaused ? ACCENT_GOLD : ACCENT_TEAL
-        )
         DispatchQueue.main.async { [weak self] in self?.refreshUI() }
     }
 
-    func stopActiveLinkDownload(silent: Bool) {
+    func rebuildLinkJobsList() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.linkJobsDocView != nil else { return }
+            self.stateLock.lock()
+            let snapshot = self.linkJobs
+            self.stateLock.unlock()
+
+            self.linkJobsDocView.subviews.forEach { $0.removeFromSuperview() }
+            self.linkRowViews.removeAll()
+
+            let rowH: CGFloat = 46
+            let gap: CGFloat = 6
+            let docW = self.linkJobsScroll.frame.width
+            var y: CGFloat = 0
+
+            for job in snapshot {
+                let row = LinkTransferRowView(frame: NSRect(x: 0, y: y, width: docW, height: rowH))
+                let jobId = job.id
+                row.onTogglePause = { [weak self] in self?.togglePauseLinkJob(id: jobId) }
+                row.onStop = { [weak self] in self?.stopLinkJob(id: jobId) }
+                row.onReveal = { [weak self] in
+                    self?.stateLock.lock()
+                    let target = self?.linkJobs.first(where: { $0.id == jobId })?.revealPath ?? ""
+                    self?.stateLock.unlock()
+                    if !target.isEmpty { self?.revealPathInFinder(target) }
+                }
+                row.onDismiss = { [weak self] in self?.dismissLinkJob(id: jobId) }
+                row.apply(job: job)
+                self.linkJobsDocView.addSubview(row)
+                self.linkRowViews[jobId] = row
+                y += rowH + gap
+            }
+            let totalH = max(self.linkJobsScroll.frame.height, y)
+            self.linkJobsDocView.frame = NSRect(x: 0, y: 0, width: docW, height: totalH)
+        }
+    }
+
+    func updateLinkJobRow(_ jobId: String) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.stateLock.lock()
+            let job = self.linkJobs.first(where: { $0.id == jobId })
+            self.stateLock.unlock()
+            if let j = job, let row = self.linkRowViews[jobId] {
+                row.apply(job: j)
+            } else if job != nil {
+                self.rebuildLinkJobsList()
+            }
+        }
+    }
+
+    func dismissLinkJob(id: String) {
         stateLock.lock()
-        guard let proc = activeLinkProcess else {
+        linkJobs.removeAll { $0.id == id }
+        stateLock.unlock()
+        rebuildLinkJobsList()
+        syncAggregateTransferStatus()
+    }
+
+    func togglePauseLinkJob(id: String) {
+        stateLock.lock()
+        guard let job = linkJobs.first(where: { $0.id == id }),
+              let proc = job.process, proc.isRunning else {
             stateLock.unlock()
             return
         }
         let pid = proc.processIdentifier
-        let wasPaused = linkDownloadPaused
-        linkDownloadCancelled = true
-        linkDownloadPaused = false
-        activeLinkProcess = nil
+        let newPaused = !job.isPaused
+        job.isPaused = newPaused
         stateLock.unlock()
 
-        if wasPaused {
-            signalProcessTree(rootPid: pid, sig: SIGCONT)
-        }
-        signalProcessTree(rootPid: pid, sig: SIGTERM)
-
-        let outRoot = outputRootURL()
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.65) { [weak self] in
-            if proc.isRunning {
-                self?.signalProcessTree(rootPid: pid, sig: SIGKILL)
-            }
-            let stageDir = outRoot.appendingPathComponent(".siphon_stage_\(pid)")
-            try? FileManager.default.removeItem(at: stageDir)
-        }
-
-        if !silent {
-            setLinkDownloadControlsVisible(active: false, paused: false)
-            setLinkProgress(nil, status: "Download stopped", color: INK_SECONDARY)
-            DispatchQueue.main.async { [weak self] in self?.refreshUI() }
-        }
+        signalProcessTree(rootPid: pid, sig: newPaused ? SIGSTOP : SIGCONT)
+        updateLinkJobRow(id)
+        syncAggregateTransferStatus()
     }
 
-    func setLinkProgress(_ pct: Int?, status: String? = nil, color: NSColor = .secondaryLabelColor) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            if let s = status {
-                self.linkStatusLbl.stringValue = s
-                self.linkStatusLbl.toolTip = s
-                self.linkStatusLbl.textColor = color
+    func stopLinkJob(id: String) {
+        stateLock.lock()
+        guard let job = linkJobs.first(where: { $0.id == id }) else {
+            stateLock.unlock()
+            return
+        }
+        let proc = job.process
+        let pid = proc?.processIdentifier ?? 0
+        let wasPaused = job.isPaused
+        job.isCancelled = true
+        job.isPaused = false
+        job.process = nil
+        linkJobs.removeAll { $0.id == id }
+        stateLock.unlock()
+
+        if pid > 1 {
+            if wasPaused { signalProcessTree(rootPid: pid, sig: SIGCONT) }
+            signalProcessTree(rootPid: pid, sig: SIGTERM)
+            let outRoot = outputRootURL()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.65) { [weak self] in
+                if let p = proc, p.isRunning {
+                    self?.signalProcessTree(rootPid: pid, sig: SIGKILL)
+                }
+                let stageDir = outRoot.appendingPathComponent(".siphon_stage_\(pid)")
+                try? FileManager.default.removeItem(at: stageDir)
             }
-            if let p = pct {
-                self.linkProgressTrack.isHidden = false
-                let clamped = max(4, min(100, p))
-                let w = self.linkProgressTrack.frame.width * CGFloat(clamped) / 100.0
-                self.linkProgressFill.frame = NSRect(x: 0, y: 0, width: w, height: 4)
-            } else {
-                self.linkProgressTrack.isHidden = true
+        }
+
+        rebuildLinkJobsList()
+        syncAggregateTransferStatus()
+    }
+
+    func stopAllLinkDownloads(silent: Bool) {
+        stateLock.lock()
+        let activeJobs = linkJobs.filter { $0.statusKind == .active }
+        for job in activeJobs {
+            job.isCancelled = true
+            job.isPaused = false
+        }
+        if !silent {
+            linkJobs.removeAll { $0.statusKind == .active }
+        }
+        stateLock.unlock()
+
+        let outRoot = outputRootURL()
+        for job in activeJobs {
+            if let proc = job.process, proc.isRunning {
+                let pid = proc.processIdentifier
+                signalProcessTree(rootPid: pid, sig: SIGCONT)
+                signalProcessTree(rootPid: pid, sig: SIGTERM)
+                let stageDir = outRoot.appendingPathComponent(".siphon_stage_\(pid)")
+                try? FileManager.default.removeItem(at: stageDir)
             }
+        }
+        if !silent {
+            rebuildLinkJobsList()
+            syncAggregateTransferStatus()
         }
     }
 
@@ -4218,61 +4465,94 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
                 linkTextField.stringValue = clip
                 runLinkFetch(rawText: clip, andTranscribe: andTranscribe)
             } else {
-                setLinkProgress(nil, status: "Paste a video link or share text first.", color: .systemOrange)
+                linkStatusLbl.stringValue = "Paste a video link or share text first."
+                linkStatusLbl.textColor = .systemOrange
             }
             return
         }
         runLinkFetch(rawText: rawInput, andTranscribe: andTranscribe)
     }
 
+    private func selectedQualityShortTag(qualityId: String, andTranscribe: Bool, allowAutoCC: Bool) -> String {
+        if andTranscribe {
+            if let info = probedLink, info.mediaType == "images" { return "Post Text" }
+            let langTag = linkLangPopup?.selectedTag() ?? -1
+            if langTag >= 0 && langTag < activeLangChoices.count {
+                if activeLangChoices[langTag].hasOfficialCC { return "Official CC" }
+                if allowAutoCC { return "Auto CC" }
+            }
+            return "Transcribe"
+        }
+        if let info = probedLink, info.mediaType == "images" { return "Photos" }
+        if qualityId == "audio" { return "Audio M4A" }
+        let tag = linkQualityPopup?.selectedTag() ?? -1
+        if tag >= 0 && tag < activeResolutionChoices.count {
+            let lbl = activeResolutionChoices[tag].label
+            return lbl.components(separatedBy: "·").first?.trimmingCharacters(in: .whitespaces) ?? lbl
+        }
+        return qualityId == "best" ? "Best" : "\(qualityId)p"
+    }
+
     func runLinkFetch(rawText: String, andTranscribe: Bool) {
-        cancelActiveProbe()
         let chosenLang = currentSelectedLang()
         let chosenQuality = currentSelectedQuality()
         let allowAutoCC = currentSelectedUseAutoCC()
-        stateLock.lock()
-        if linkBusy { stateLock.unlock(); return }
-        linkBusy = true
-        linkDownloadPaused = false
-        linkDownloadCancelled = false
-        if !andTranscribe { activeDownloadOnlyCount += 1 }
-        stateLock.unlock()
+
+        let initialTitle: String
+        if let p = probedLink, p.sourceInput == rawText, !p.title.isEmpty {
+            initialTitle = p.title
+        } else {
+            initialTitle = rawText
+        }
+        let qTag = selectedQualityShortTag(qualityId: chosenQuality, andTranscribe: andTranscribe, allowAutoCC: allowAutoCC)
 
         guard let scriptURL = Bundle.main.url(forResource: "fetch_link", withExtension: "py") else {
-            stateLock.lock()
-            linkBusy = false
-            if !andTranscribe { activeDownloadOnlyCount = max(0, activeDownloadOnlyCount - 1) }
-            stateLock.unlock()
-            setLinkProgress(nil, status: "Missing fetch_link.py in app bundle.", color: .systemRed)
+            linkStatusLbl.stringValue = "Missing fetch_link.py in app bundle."
+            linkStatusLbl.textColor = .systemRed
             return
         }
 
+        // Prevent accidental duplicate clicks on the exact same active URL + quality + mode
+        stateLock.lock()
+        let isDup = linkJobs.contains {
+            $0.statusKind == .active && !$0.isCancelled &&
+            $0.sourceInput == rawText && $0.qualityId == chosenQuality && $0.andTranscribe == andTranscribe
+        }
+        if isDup {
+            stateLock.unlock()
+            return
+        }
+        let job = LinkDownloadJob(
+            sourceInput: rawText,
+            qualityId: chosenQuality,
+            qualityTag: qTag,
+            andTranscribe: andTranscribe,
+            initialTitle: initialTitle
+        )
+        linkJobs.insert(job, at: 0)
+        if linkJobs.count > 24 {
+            // Keep all active jobs + most recent completed jobs
+            let actives = linkJobs.filter { $0.statusKind == .active || $0.statusKind == .transcribing }
+            let finished = linkJobs.filter { $0.statusKind == .done || $0.statusKind == .failed }.prefix(max(4, 24 - actives.count))
+            linkJobs = actives + finished
+        }
+        if !andTranscribe { activeDownloadOnlyCount += 1 }
+        stateLock.unlock()
+
         let outRoot = outputRootURL()
         try? FileManager.default.createDirectory(at: outRoot, withIntermediateDirectories: true)
-        setLinkDownloadControlsVisible(active: true, paused: false)
-        setLinkProgress(2, status: "Resolving link…", color: ACCENT_TEAL)
-        stateLock.lock()
-        activeTransferLabel = "Resolving…"
-        activeTransferProgress = 0.02
-        stateLock.unlock()
-        DispatchQueue.main.async { [weak self] in self?.refreshUI() }
+        rebuildLinkJobsList()
+        syncAggregateTransferStatus()
 
         downloadQueue.async { [weak self] in
             guard let self = self else { return }
-            var handedOffToASR = false
             defer {
                 self.stateLock.lock()
-                self.linkBusy = false
-                self.activeLinkProcess = nil
-                self.linkDownloadPaused = false
+                job.process = nil
+                job.isPaused = false
                 if !andTranscribe { self.activeDownloadOnlyCount = max(0, self.activeDownloadOnlyCount - 1) }
-                if !handedOffToASR {
-                    self.activeTransferLabel = nil
-                    self.activeTransferProgress = nil
-                }
                 self.stateLock.unlock()
-                self.setLinkDownloadControlsVisible(active: false, paused: false)
-                DispatchQueue.main.async { [weak self] in self?.refreshUI() }
+                self.syncAggregateTransferStatus()
             }
 
             let pythonBin = FileManager.default.isExecutableFile(atPath: VENV_PYTHON) ? VENV_PYTHON : "/usr/bin/python3"
@@ -4316,48 +4596,60 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
 
                 for line in complete {
                     let s = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if s.hasPrefix("STATUS:") {
+                    if s.hasPrefix("TITLE:") {
+                        let t = String(s.dropFirst("TITLE:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !t.isEmpty {
+                            self?.stateLock.lock()
+                            if !job.isCancelled { job.fullTitle = t }
+                            self?.stateLock.unlock()
+                            self?.updateLinkJobRow(job.id)
+                        }
+                    } else if s.hasPrefix("STATUS:") {
                         let msg = String(s.dropFirst("STATUS:".count))
                         let isMerging = msg.localizedCaseInsensitiveContains("merging")
                         let isCaptions = msg.localizedCaseInsensitiveContains("caption")
                         self?.stateLock.lock()
-                        let curProg = self?.activeTransferProgress ?? 0.0
-                        let nextProg: CGFloat
-                        if isMerging {
-                            self?.activeTransferLabel = "Merging…"
-                            nextProg = max(curProg, 0.96)
-                        } else if isCaptions {
-                            self?.activeTransferLabel = "Captions…"
-                            nextProg = max(curProg, 0.45)
-                        } else if msg.hasPrefix("Downloading") {
-                            self?.activeTransferLabel = "Downloading"
-                            nextProg = max(curProg, 0.03)
-                        } else {
-                            self?.activeTransferLabel = "Fetching…"
-                            nextProg = max(curProg, 0.03)
+                        let cancelled = job.isCancelled
+                        let paused = job.isPaused
+                        if !cancelled {
+                            if isMerging {
+                                job.statusText = "Merging…"
+                                job.progress = max(job.progress, 96)
+                                job.speedText = ""
+                            } else if isCaptions {
+                                job.statusText = "Captions…"
+                                job.progress = max(job.progress, 45)
+                            } else if msg.hasPrefix("Downloading") {
+                                job.statusText = "Downloading"
+                                job.progress = max(job.progress, 3)
+                            } else {
+                                job.statusText = "Fetching…"
+                                job.progress = max(job.progress, 3)
+                            }
                         }
-                        self?.activeTransferProgress = nextProg
                         self?.stateLock.unlock()
-                        let barPct = Int(round(nextProg * 100.0))
-                        self?.setLinkProgress(barPct, status: msg, color: isCaptions ? ACCENT_GOLD : ACCENT_TEAL)
-                        DispatchQueue.main.async { [weak self] in self?.refreshUI() }
+                        if !cancelled && !paused {
+                            self?.updateLinkJobRow(job.id)
+                            self?.syncAggregateTransferStatus()
+                        }
                     } else if s.hasPrefix("PROGRESS:") {
-                        if let rawPct = Int(s.dropFirst("PROGRESS:".count)) {
+                        let payload = String(s.dropFirst("PROGRESS:".count))
+                        let pieces = payload.components(separatedBy: "|")
+                        if let rawPct = Int(pieces[0].trimmingCharacters(in: .whitespaces)) {
                             let pct = max(1, min(100, rawPct))
-                            let frac = CGFloat(pct) / 100.0
+                            let spd = pieces.count > 1 ? pieces[1].trimmingCharacters(in: .whitespaces) : ""
                             self?.stateLock.lock()
-                            let isPaused = self?.linkDownloadPaused ?? false
-                            let isCancelled = self?.linkDownloadCancelled ?? false
-                            if !isCancelled {
-                                self?.activeTransferProgress = frac
-                                if !isPaused {
-                                    self?.activeTransferLabel = "Downloading"
-                                }
+                            let cancelled = job.isCancelled
+                            let paused = job.isPaused
+                            if !cancelled {
+                                job.progress = pct
+                                if !spd.isEmpty { job.speedText = spd }
+                                if !paused { job.statusText = "Downloading" }
                             }
                             self?.stateLock.unlock()
-                            if !isCancelled && !isPaused {
-                                self?.setLinkProgress(pct, status: "Downloading · \(pct)%", color: ACCENT_TEAL)
-                                DispatchQueue.main.async { [weak self] in self?.refreshUI() }
+                            if !cancelled && !paused {
+                                self?.updateLinkJobRow(job.id)
+                                self?.syncAggregateTransferStatus()
                             }
                         }
                     } else if s.hasPrefix("RESULT:") {
@@ -4377,7 +4669,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
             var rc: Int32 = -1
             if (try? proc.run()) != nil {
                 self.stateLock.lock()
-                self.activeLinkProcess = proc
+                job.process = proc
                 self.stateLock.unlock()
                 proc.waitUntilExit()
                 rc = proc.terminationStatus
@@ -4389,12 +4681,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
             let errOut = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
 
             self.stateLock.lock()
-            let wasCancelled = self.linkDownloadCancelled
+            let wasCancelled = job.isCancelled
             self.stateLock.unlock()
-            if wasCancelled {
-                self.setLinkProgress(nil, status: "Download stopped", color: INK_SECONDARY)
-                return
-            }
+            if wasCancelled { return }
 
             bufLock.lock()
             let parsed = resultJSON
@@ -4405,8 +4694,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
                 let errMsg = (parsed?["error"] as? String)
                     ?? errOut.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\n").last
                     ?? "Failed to resolve link."
-                self.setLinkProgress(nil, status: "Error: \(errMsg)", color: .systemRed)
-                notify(title: "Siphon · Link Error", subtitle: "Could not fetch link", body: String(errMsg.prefix(120)))
+                self.stateLock.lock()
+                job.statusKind = .failed
+                job.errorMessage = errMsg
+                self.stateLock.unlock()
+                self.updateLinkJobRow(job.id)
+                notify(title: "Siphon · Link Error", subtitle: String(job.fullTitle.prefix(40)), body: String(errMsg.prefix(120)))
                 return
             }
 
@@ -4432,7 +4725,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
 
             let ccBadge = usedAutoCC ? "AI Auto" : "Official"
             var metaParts = [platform]
-            if !author.isEmpty { metaParts.append(author) }
             if usedOfficialSubs {
                 metaParts.append("\(ccBadge) \(subLang.uppercased())")
             } else if mediaType == "images" {
@@ -4442,21 +4734,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
                 let durStr = formatDuration(durSec)
                 if !durStr.isEmpty { metaParts.append(durStr) }
             } else {
+                if !job.qualityTag.isEmpty && job.qualityTag != "Transcribe" { metaParts.append(job.qualityTag) }
                 let durStr = formatDuration(durSec)
                 if !durStr.isEmpty { metaParts.append(durStr) }
             }
-            if hashtagCount > 0 { metaParts.append("\(hashtagCount) tags") }
+            if !author.isEmpty && metaParts.count < 3 { metaParts.append(author) }
+            if hashtagCount > 0 && mediaType == "images" { metaParts.append("\(hashtagCount) tags") }
             let metaLine = metaParts.joined(separator: " · ")
 
-            DispatchQueue.main.async { [weak self] in
-                guard let self = self else { return }
-                self.linkLastFilePath = revealTarget
-                self.linkResultTitleLbl.stringValue = title
-                self.linkResultMetaLbl.stringValue = metaLine
-                self.linkResultCard.isHidden = false
-            }
-
-            // Case 1: YouTube official or opt-in AI auto captions fast-path (bundled with post.md + metadata.json)
+            // Case 1: Official or opt-in AI auto captions fast-path
             if usedOfficialSubs && !transcriptPath.isEmpty {
                 let txt = (try? String(contentsOfFile: transcriptPath, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 if self.settings.auto_copy && !txt.isEmpty {
@@ -4464,14 +4750,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
                 }
                 self.setStatus("Done · \(ccBadge) \(subLang.uppercased()) (\(txt.count) chars)")
                 self.stateLock.lock()
-                self.activeTransferProgress = 1.0
+                job.fullTitle = title
+                job.statusKind = .done
+                job.metaLine = self.settings.auto_copy ? "\(metaLine) · Copied" : metaLine
+                job.revealPath = revealTarget
                 self.stateLock.unlock()
-                Thread.sleep(forTimeInterval: 0.30)
-                self.setLinkProgress(
-                    nil,
-                    status: self.settings.auto_copy ? "Done · \(ccBadge) \(subLang.uppercased()) captions + post bundled" : "Done · \(ccBadge) captions bundled",
-                    color: ACCENT_TEAL
-                )
+                self.updateLinkJobRow(job.id)
                 notify(
                     title: "Siphon · \(ccBadge) Captions Ready",
                     subtitle: String(title.prefix(45)),
@@ -4480,7 +4764,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
                 return
             }
 
-            // Case 2: Image / Photo Carousel post (bundled with post.md + hashtags + metadata.json)
+            // Case 2: Image / Photo Carousel post
             if mediaType == "images" {
                 var captionCopied = false
                 if andTranscribe && !postMdPath.isEmpty,
@@ -4491,15 +4775,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
                         captionCopied = true
                     }
                 }
-                self.stateLock.lock()
-                self.activeTransferProgress = 1.0
-                self.stateLock.unlock()
-                Thread.sleep(forTimeInterval: 0.30)
                 let photoWord = imageCount == 1 ? "1 photo" : "\(imageCount) photos"
-                let doneMsg = captionCopied
-                    ? "Bundled \(photoWord) + post text copied"
-                    : "Bundled \(photoWord) + post.md in \(abbreviatePath(revealTarget))"
-                self.setLinkProgress(nil, status: doneMsg, color: ACCENT_TEAL)
+                self.stateLock.lock()
+                job.fullTitle = title
+                job.statusKind = .done
+                job.metaLine = captionCopied ? "\(metaLine) · Copied" : metaLine
+                job.revealPath = revealTarget
+                self.stateLock.unlock()
+                self.updateLinkJobRow(job.id)
                 notify(
                     title: "Siphon · \(platform) Post Bundled",
                     subtitle: String(title.prefix(45)),
@@ -4508,27 +4791,34 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
                 return
             }
 
-            // Case 3: Video/Audio -> Local MLX or Cloud ASR transcription (saved into the same bundle folder!)
+            // Case 3: Video/Audio -> Local MLX or Cloud ASR transcription
             if andTranscribe && !filePath.isEmpty {
-                handedOffToASR = true
-                self.setLinkProgress(100, status: "Transcribing \(title.prefix(24))…", color: ACCENT_GOLD)
+                self.stateLock.lock()
+                job.fullTitle = title
+                job.statusKind = .transcribing
+                job.statusText = "Transcribing…"
+                job.revealPath = revealTarget
+                self.stateLock.unlock()
+                self.updateLinkJobRow(job.id)
                 let fileURL = URL(fileURLWithPath: filePath)
                 let targetBundleDir = !bundleDirPath.isEmpty ? URL(fileURLWithPath: bundleDirPath) : fileURL.deletingLastPathComponent()
                 self.workerQueue.async { [weak self] in
-                    self?.stateLock.lock()
-                    self?.activeTransferLabel = nil
-                    self?.activeTransferProgress = nil
-                    self?.stateLock.unlock()
                     self?.transcribeFile(fileURL, outputDir: targetBundleDir)
-                    self?.setLinkProgress(nil, status: "Done · Transcript + post bundled & copied", color: ACCENT_TEAL)
+                    self?.stateLock.lock()
+                    job.statusKind = .done
+                    job.metaLine = "\(platform) · Transcript Ready"
+                    self?.stateLock.unlock()
+                    self?.updateLinkJobRow(job.id)
                 }
             } else {
-                // Case 4: Video + post.md + metadata.json bundled cleanly together
+                // Case 4: Video or Audio M4A + post.md + metadata.json bundled cleanly
                 self.stateLock.lock()
-                self.activeTransferProgress = 1.0
+                job.fullTitle = title
+                job.statusKind = .done
+                job.metaLine = metaLine
+                job.revealPath = revealTarget
                 self.stateLock.unlock()
-                Thread.sleep(forTimeInterval: 0.35)
-                self.setLinkProgress(nil, status: "Bundled in \(abbreviatePath(revealTarget))", color: ACCENT_TEAL)
+                self.updateLinkJobRow(job.id)
                 notify(
                     title: "Siphon · \(platform) Bundled",
                     subtitle: String(title.prefix(45)),
