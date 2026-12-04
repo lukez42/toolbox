@@ -114,16 +114,20 @@ class GlassCardView: NSView {
 func makeLiquidGlassBackdrop(frame: NSRect, cornerRadius: CGFloat = 22) -> (root: NSView, content: NSView) {
     let content = NSView(frame: NSRect(origin: .zero, size: frame.size))
     content.autoresizingMask = [.width, .height]
-    if #available(macOS 26.0, *) {
-        let glass = NSGlassEffectView(frame: frame)
-        glass.style = .regular
-        glass.cornerRadius = cornerRadius
-        glass.tintColor = adaptiveColor(
-            light: NSColor(calibratedWhite: 1.0, alpha: 0.22),
-            dark:  NSColor(calibratedWhite: 0.08, alpha: 0.20)
+    if #available(macOS 26.0, *),
+       let glassClass = NSClassFromString("NSGlassEffectView") as? NSView.Type {
+        let glass = glassClass.init(frame: frame)
+        glass.setValue(0, forKey: "style") // NSGlassEffectView.Style.regular
+        glass.setValue(cornerRadius, forKey: "cornerRadius")
+        glass.setValue(
+            adaptiveColor(
+                light: NSColor(calibratedWhite: 1.0, alpha: 0.22),
+                dark:  NSColor(calibratedWhite: 0.08, alpha: 0.20)
+            ),
+            forKey: "tintColor"
         )
         glass.autoresizingMask = [.width, .height]
-        glass.contentView = content
+        glass.setValue(content, forKey: "contentView")
         return (glass, content)
     } else {
         let vib = NSVisualEffectView(frame: frame)
@@ -770,7 +774,30 @@ func makeSiphonTaijiPath(cx: CGFloat = 9.0, midY: CGFloat = 7.7, lobeR: CGFloat 
     let rad = tiltCCWDeg * CGFloat.pi / 180.0
     var xform = CGAffineTransform(translationX: cx, y: midY).rotated(by: rad)
     let transformed = raw.mutableCopy(using: &xform)!
-    return NSBezierPath(cgPath: transformed)
+    let bp = NSBezierPath()
+    transformed.applyWithBlock { elementPtr in
+        let el = elementPtr.pointee
+        switch el.type {
+        case .moveToPoint:
+            bp.move(to: el.points[0])
+        case .addLineToPoint:
+            bp.line(to: el.points[0])
+        case .addQuadCurveToPoint:
+            let cur = bp.currentPoint
+            let q = el.points[0]
+            let end = el.points[1]
+            let c1 = NSPoint(x: cur.x + (2.0 / 3.0) * (q.x - cur.x), y: cur.y + (2.0 / 3.0) * (q.y - cur.y))
+            let c2 = NSPoint(x: end.x + (2.0 / 3.0) * (q.x - end.x), y: end.y + (2.0 / 3.0) * (q.y - end.y))
+            bp.curve(to: end, controlPoint1: c1, controlPoint2: c2)
+        case .addCurveToPoint:
+            bp.curve(to: el.points[2], controlPoint1: el.points[0], controlPoint2: el.points[1])
+        case .closeSubpath:
+            bp.close()
+        @unknown default:
+            break
+        }
+    }
+    return bp
 }
 
 func makeSiphonWavePath(cx: CGFloat = 9.0, waveY: CGFloat = 7.8, amp: CGFloat = 1.65, halfSpan: CGFloat = 6.5, phase: CGFloat = 0, closeBottom: Bool) -> NSBezierPath {

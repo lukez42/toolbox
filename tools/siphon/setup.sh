@@ -74,8 +74,8 @@ else
   echo "==> Existing private Root CA preserved."
 fi
 
-# 5. Write wx_channels_download config.yaml if missing (Siphon.app keeps hook + Videos dir synced)
-if [[ ! -f "$WX_DIR/config.yaml" ]]; then
+# 5. Write wx_channels_download config.yaml if missing or still upstream default (Siphon.app keeps hook + Videos dir synced)
+if [[ ! -f "$WX_DIR/config.yaml" ]] || ! grep -q "local_ca.pem" "$WX_DIR/config.yaml"; then
   sed \
     -e "s|__DOWNLOAD_DIR__|$OUTPUT_DIR|g" \
     -e "s|__CERT_PEM__|$CERT_DIR/local_ca.pem|g" \
